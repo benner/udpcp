@@ -342,32 +342,23 @@ impl<'a> ReceiveState<'a> {
             .max(Duration::from_millis(1))
     }
 
-    fn on_idle_tick(
+    fn nack_due_gaps(
         &mut self,
         sock: &UdpSocket,
         addr: SocketAddr,
-        last_data_at: Instant,
         last_nack_at: Option<Instant>,
-        limits: RecvLimits,
-    ) -> io::Result<TickOutcome> {
+        holdoff: Duration,
+    ) -> io::Result<Option<Instant>> {
         let now = Instant::now();
-
-        if now.duration_since(last_data_at) >= limits.idle_timeout {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "idle timeout: sender disappeared",
-            ));
+        let due = self
+            .next_nack_deadline(holdoff, last_nack_at)
+            .is_some_and(|deadline| now >= deadline);
+        if !due {
+            return Ok(None);
         }
 
-        if self
-            .next_nack_deadline(limits.nack_holdoff, last_nack_at)
-            .is_some_and(|d| now >= d)
-        {
-            self.nack_gaps(sock, addr)?;
-            return Ok(TickOutcome::Nacked(now));
-        }
-
-        Ok(TickOutcome::Waiting)
+        self.nack_gaps(sock, addr)?;
+        Ok(Some(now))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -414,17 +405,23 @@ enum DoneOutcome {
     Complete,
 }
 
-enum TickOutcome {
-    Waiting,
-    Nacked(Instant),
-}
-
 impl Drop for ReceiveState<'_> {
     fn drop(&mut self) {
         // Clean up the sibling tmp on abandoned receives (idle timeout, error).
         // After finalize() the tmp has already been renamed, so this is a no-op.
         let _ = fs::remove_file(&self.tmp_path);
     }
+}
+
+fn check_idle(last_data_at: Instant, idle_timeout: Duration) -> io::Result<()> {
+    if last_data_at.elapsed() >= idle_timeout {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "idle timeout: sender disappeared",
+        ));
+    }
+
+    Ok(())
 }
 
 fn linger(
@@ -527,15 +524,16 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
 
         let (n, from) = match sock.recv_from(&mut buf) {
             Err(e) if is_timeout(&e) => {
-                let tick = match (&mut state, sender) {
-                    (Some(ctx), Some(sndr)) => {
-                        ctx.on_idle_tick(sock, sndr, last_data_at, last_nack_at, limits)
-                    }
-                    _ => Ok(TickOutcome::Waiting),
+                let nacked_at = match (&mut state, sender) {
+                    (Some(ctx), Some(sndr)) => check_idle(last_data_at, limits.idle_timeout)
+                        .and_then(|()| {
+                            ctx.nack_due_gaps(sock, sndr, last_nack_at, limits.nack_holdoff)
+                        }),
+                    _ => Ok(None),
                 };
-                match tick {
-                    Ok(TickOutcome::Nacked(at)) => last_nack_at = Some(at),
-                    Ok(TickOutcome::Waiting) => {}
+                match nacked_at {
+                    Ok(Some(at)) => last_nack_at = Some(at),
+                    Ok(None) => {}
                     Err(e) => abandon_transfer(
                         e,
                         serve,
