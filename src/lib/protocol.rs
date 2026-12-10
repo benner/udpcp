@@ -44,6 +44,7 @@ pub(crate) const NACK_REISSUE_INTERVAL: Duration = RETRANSMIT_TIMEOUT;
 pub(crate) const MAX_RETRANSMIT_PASSES: usize = 60;
 pub(crate) const MAX_HANDSHAKE_ATTEMPTS: usize = 60;
 pub(crate) const RECEIVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const FINALIZE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Tunable sender retry and timeout limits, defaulting to the module
 /// constants. Threaded into the send path so the CLI can override them and
