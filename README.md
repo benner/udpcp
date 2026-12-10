@@ -223,6 +223,12 @@ transport corruption, not against a malicious peer. A sender can create or
 overwrite `<name>` and `<name>.tmp` in the receiver's working directory (or
 the explicit output path).
 
+Source addresses are not verified either, so a forged `INIT` can point the
+receiver's replies at a third party. To keep the receiver from being used as
+a traffic amplifier, the NACK bytes it sends in a transfer never exceed three
+times the bytes it has received from that sender; a NACK list that does not
+fit is cut short and the rest is requested in a later round.
+
 Run the receiver only on trusted networks or inside an encrypted tunnel such
 as WireGuard.
 

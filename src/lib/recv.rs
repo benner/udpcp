@@ -34,6 +34,7 @@ struct ReceiveState<'a> {
     version: ProtocolVersion,
     frontier: u32,
     oldest_gap_at: Option<Instant>,
+    nack_budget: usize,
 }
 
 struct InitHeader {
@@ -173,6 +174,7 @@ impl<'a> ReceiveState<'a> {
             version,
             frontier: 0,
             oldest_gap_at: None,
+            nack_budget: 0,
         })
     }
 
@@ -247,22 +249,36 @@ impl<'a> ReceiveState<'a> {
         self.count < self.frontier
     }
 
-    fn collect_missing(&self, upto: u32) -> Vec<u32> {
-        let upto = upto.min(self.total);
-        let mut missing = Vec::new();
-
-        for seq in 0..upto {
-            if !self.is_received(seq) {
-                missing.push(seq);
-            }
-        }
-
-        missing
+    fn collect_missing(&self, upto: u32, limit: usize) -> Vec<u32> {
+        (0..upto.min(self.total))
+            .filter(|&seq| !self.is_received(seq))
+            .take(limit)
+            .collect()
     }
 
-    fn emit_nacks(&self, sock: &UdpSocket, addr: SocketAddr, missing: &[u32]) -> io::Result<()> {
+    fn credit_received(&mut self, datagram_len: usize) {
+        self.nack_budget = self
+            .nack_budget
+            .saturating_add(datagram_len.saturating_mul(NACK_AMPLIFICATION_LIMIT));
+    }
+
+    fn affordable_nacks(&self) -> usize {
+        let full_packets = self.nack_budget / FULL_NACK_PACKET_SIZE;
+        let partial_packet = self.nack_budget % FULL_NACK_PACKET_SIZE;
+
+        full_packets * MAX_NACKS_PER_PACKET
+            + partial_packet.saturating_sub(HEADER_SIZE) / SEQUENCE_BYTES
+    }
+
+    fn emit_nacks(
+        &mut self,
+        sock: &UdpSocket,
+        addr: SocketAddr,
+        missing: &[u32],
+    ) -> io::Result<()> {
         for batch in missing.chunks(MAX_NACKS_PER_PACKET) {
             let payload = encode_nack_payload(batch);
+            self.nack_budget = self.nack_budget.saturating_sub(HEADER_SIZE + payload.len());
             send_packet(
                 sock,
                 addr,
@@ -278,11 +294,12 @@ impl<'a> ReceiveState<'a> {
         Ok(())
     }
 
-    fn send_nacks(&self, sock: &UdpSocket, addr: SocketAddr) -> io::Result<()> {
-        let missing = self.collect_missing(self.total);
+    fn send_nacks(&mut self, sock: &UdpSocket, addr: SocketAddr) -> io::Result<()> {
         self.reporter.report(TransferEvent::MissingChunks {
-            count: missing.len(),
+            count: (self.total - self.count) as usize,
         });
+
+        let missing = self.collect_missing(self.total, self.affordable_nacks());
 
         self.emit_nacks(sock, addr, missing.as_slice())
     }
@@ -300,8 +317,8 @@ impl<'a> ReceiveState<'a> {
         Some(at)
     }
 
-    fn nack_gaps(&self, sock: &UdpSocket, addr: SocketAddr) -> io::Result<()> {
-        let missing = self.collect_missing(self.frontier);
+    fn nack_gaps(&mut self, sock: &UdpSocket, addr: SocketAddr) -> io::Result<()> {
+        let missing = self.collect_missing(self.frontier, self.affordable_nacks());
         if missing.is_empty() {
             return Ok(());
         }
@@ -326,7 +343,7 @@ impl<'a> ReceiveState<'a> {
     }
 
     fn on_idle_tick(
-        &self,
+        &mut self,
         sock: &UdpSocket,
         addr: SocketAddr,
         last_data_at: Instant,
@@ -510,7 +527,7 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
 
         let (n, from) = match sock.recv_from(&mut buf) {
             Err(e) if is_timeout(&e) => {
-                let tick = match (&state, sender) {
+                let tick = match (&mut state, sender) {
                     (Some(ctx), Some(sndr)) => {
                         ctx.on_idle_tick(sock, sndr, last_data_at, last_nack_at, limits)
                     }
@@ -543,6 +560,10 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
         }
 
         last_data_at = Instant::now();
+        if let Some(ctx) = &mut state {
+            ctx.credit_received(n);
+        }
+
         let Some((header, payload_end)) = parse_packet(&buf, n) else {
             continue;
         };
@@ -556,7 +577,8 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
                             reporter.report(TransferEvent::BadInit { reason: &e });
                             continue;
                         }
-                        Ok(ctx) => {
+                        Ok(mut ctx) => {
+                            ctx.credit_received(n);
                             sender = Some(from);
                             state = Some(ctx);
                             last_nack_at = None;
@@ -1394,5 +1416,125 @@ mod tests {
 
         handle.join().unwrap().unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), data);
+    }
+
+    const SPOOFED_CHUNK_COUNT: u32 = 100_000;
+
+    fn spawn_short_lived_receiver(
+        dir: &Path,
+    ) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
+        let dst_str = dir.join("d.bin").to_str().unwrap().to_string();
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let config = RecvConfig {
+            serve: false,
+            linger_timeout: Duration::from_millis(200),
+            reporter: &NullReporter,
+            limits: RecvLimits {
+                idle_timeout: Duration::from_secs(1),
+                nack_holdoff: Duration::from_millis(10),
+            },
+        };
+        let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
+
+        (recv_addr, handle)
+    }
+
+    fn send_one_byte_chunk_init(client: &UdpSocket, recv_addr: SocketAddr) -> usize {
+        let mut init = vec![0u8; NAME_OFFSET + 1];
+        init[0] = ProtocolVersion::V1 as u8;
+        init[SIZE_OFFSET..CHUNK_SIZE_OFFSET]
+            .copy_from_slice(&u64::from(SPOOFED_CHUNK_COUNT).to_be_bytes());
+        init[CHUNK_SIZE_OFFSET..HASH_OFFSET].copy_from_slice(&1u32.to_be_bytes());
+        init[NAME_OFFSET] = b'd';
+        send_packet(
+            client,
+            recv_addr,
+            &PacketHeader {
+                packet_type: PacketType::Init,
+                seq: 0,
+                payload_len: init.len() as u16,
+            },
+            &init,
+        )
+        .unwrap();
+
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let (n, _) = client.recv_from(&mut buf).unwrap();
+        assert!(decode_header(&buf[..n]).unwrap().packet_type == PacketType::Ack);
+
+        HEADER_SIZE + init.len()
+    }
+
+    fn drain_nack_bytes(client: &UdpSocket) -> usize {
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let mut nack_bytes = 0;
+
+        while let Ok((n, _)) = client.recv_from(&mut buf) {
+            if decode_header(&buf[..n]).unwrap().packet_type == PacketType::Nack {
+                nack_bytes += n;
+            }
+        }
+
+        nack_bytes
+    }
+
+    #[test]
+    fn done_nacks_stay_within_the_amplification_limit() {
+        let dir = tempdir().unwrap();
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+
+        let mut sent_bytes = send_one_byte_chunk_init(&client, recv_addr);
+        send_control(&client, recv_addr, PacketType::Done, SPOOFED_CHUNK_COUNT).unwrap();
+        sent_bytes += HEADER_SIZE;
+
+        let first_round = drain_nack_bytes(&client);
+        let affordable = (sent_bytes * NACK_AMPLIFICATION_LIMIT - HEADER_SIZE) / SEQUENCE_BYTES;
+        assert_eq!(first_round, HEADER_SIZE + affordable * SEQUENCE_BYTES);
+
+        send_control(&client, recv_addr, PacketType::Done, SPOOFED_CHUNK_COUNT).unwrap();
+        sent_bytes += HEADER_SIZE;
+
+        let second_round = drain_nack_bytes(&client);
+        assert!(second_round > 0, "more received bytes must buy more NACKs");
+        assert!(first_round + second_round <= sent_bytes * NACK_AMPLIFICATION_LIMIT);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn gap_nacks_stay_within_the_amplification_limit() {
+        let dir = tempdir().unwrap();
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+
+        let mut sent_bytes = send_one_byte_chunk_init(&client, recv_addr);
+        send_packet(
+            &client,
+            recv_addr,
+            &PacketHeader {
+                packet_type: PacketType::Data,
+                seq: SPOOFED_CHUNK_COUNT - 1,
+                payload_len: 1,
+            },
+            &[0u8],
+        )
+        .unwrap();
+        sent_bytes += HEADER_SIZE + 1;
+
+        let nack_bytes = drain_nack_bytes(&client);
+        assert!(nack_bytes > 0, "the gap below the frontier must be NACKed");
+        assert!(nack_bytes <= sent_bytes * NACK_AMPLIFICATION_LIMIT);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }
