@@ -258,14 +258,19 @@ fn collect_feedback(
 ) -> io::Result<Feedback> {
     let mut missing: Vec<u32> = Vec::new();
     let mut buf = [0u8; MAX_UDP_PAYLOAD];
-    sock.set_read_timeout(Some(limits.retransmit_timeout))?;
+    let mut deadline = Instant::now() + limits.retransmit_timeout;
 
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            dedup(&mut missing);
+            return Ok(Feedback::Retransmit(missing));
+        }
+
+        sock.set_read_timeout(Some(deadline - now))?;
         match sock.recv_from(&mut buf) {
-            Err(e) if is_timeout(&e) => {
-                dedup(&mut missing);
-                return Ok(Feedback::Retransmit(missing));
-            }
+            Err(e) if is_timeout(&e) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
             Ok((n, from)) => {
                 if from != receiver_addr {
@@ -282,7 +287,7 @@ fn collect_feedback(
                             &buf[HEADER_SIZE..payload_end],
                             &mut missing,
                         );
-                        sock.set_read_timeout(Some(limits.nack_collection_timeout))?;
+                        deadline = Instant::now() + limits.nack_collection_timeout;
                     }
                     _ => {}
                 }
@@ -541,6 +546,38 @@ mod tests {
         assert!(
             matches!(feedback, Feedback::Complete),
             "FIN should end collection"
+        );
+    }
+
+    extern "C" fn ignore_signal(_: libc::c_int) {}
+
+    #[test]
+    fn collect_feedback_survives_an_interrupted_wait() {
+        use std::os::unix::thread::JoinHandleExt;
+
+        let sender_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender_addr = sender_sock.local_addr().unwrap();
+        let receiver_addr = receiver_sock.local_addr().unwrap();
+        let limits = SendLimits {
+            retransmit_timeout: Duration::from_secs(2),
+            ..SendLimits::default()
+        };
+
+        let handler = ignore_signal as extern "C" fn(libc::c_int);
+        unsafe { libc::signal(libc::SIGUSR1, handler as libc::sighandler_t) };
+
+        let handle =
+            std::thread::spawn(move || collect_feedback(&sender_sock, receiver_addr, limits));
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe { libc::pthread_kill(handle.as_pthread_t(), libc::SIGUSR1) };
+        std::thread::sleep(Duration::from_millis(100));
+        send_control(&receiver_sock, sender_addr, PacketType::Fin, 0).unwrap();
+
+        let feedback = handle.join().unwrap().unwrap();
+        assert!(
+            matches!(feedback, Feedback::Complete),
+            "an interrupted wait must keep listening for the FIN"
         );
     }
 
