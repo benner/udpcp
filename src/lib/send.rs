@@ -289,6 +289,9 @@ fn collect_feedback(
                         );
                         deadline = Instant::now() + limits.nack_collection_timeout;
                     }
+                    PacketType::Ack if missing.is_empty() => {
+                        deadline = Instant::now() + limits.retransmit_timeout;
+                    }
                     _ => {}
                 }
             }
@@ -578,6 +581,34 @@ mod tests {
         assert!(
             matches!(feedback, Feedback::Complete),
             "an interrupted wait must keep listening for the FIN"
+        );
+    }
+
+    #[test]
+    fn collect_feedback_keeps_waiting_while_acks_arrive() {
+        let sender_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender_addr = sender_sock.local_addr().unwrap();
+        let receiver_addr = receiver_sock.local_addr().unwrap();
+        let limits = SendLimits {
+            retransmit_timeout: Duration::from_millis(300),
+            ..SendLimits::default()
+        };
+
+        let busy_receiver = std::thread::spawn(move || {
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(100));
+                send_control(&receiver_sock, sender_addr, PacketType::Ack, 0).unwrap();
+            }
+            send_control(&receiver_sock, sender_addr, PacketType::Fin, 0).unwrap();
+        });
+
+        let feedback = collect_feedback(&sender_sock, receiver_addr, limits).unwrap();
+        busy_receiver.join().unwrap();
+
+        assert!(
+            matches!(feedback, Feedback::Complete),
+            "ACKs from a busy receiver must hold the wait open until the FIN"
         );
     }
 
