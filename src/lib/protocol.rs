@@ -37,6 +37,7 @@ pub(crate) const RETRANSMIT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const LINGER_RETRANSMIT_CYCLES: u64 = 5;
 pub const DEFAULT_LINGER_SECONDS: u64 = RETRANSMIT_TIMEOUT.as_secs() * LINGER_RETRANSMIT_CYCLES;
 pub(crate) const NACK_COLLECTION_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const VERIFY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 // Hold off NACKing a gap this long so brief reordering isn't read as loss.
 pub(crate) const NACK_HOLDOFF: Duration = Duration::from_millis(20);
 // Re-NACK an unfilled gap no sooner than this, leaving room for a retransmit.
@@ -55,6 +56,7 @@ pub struct SendLimits {
     pub retransmit_passes: usize,
     pub retransmit_timeout: Duration,
     pub nack_collection_timeout: Duration,
+    pub verify_timeout: Duration,
 }
 
 impl Default for SendLimits {
@@ -64,6 +66,7 @@ impl Default for SendLimits {
             retransmit_passes: MAX_RETRANSMIT_PASSES,
             retransmit_timeout: RETRANSMIT_TIMEOUT,
             nack_collection_timeout: NACK_COLLECTION_TIMEOUT,
+            verify_timeout: VERIFY_TIMEOUT,
         }
     }
 }

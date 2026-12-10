@@ -87,6 +87,10 @@ struct SendArgs {
     /// Extra wait after the first NACK to batch more
     #[arg(long, value_name = "DURATION", default_value_t = SendLimits::default().nack_collection_timeout.into())]
     nack_timeout: humantime::Duration,
+
+    /// Longest wait for the receiver to verify the file after the last chunk
+    #[arg(long, value_name = "DURATION", default_value_t = SendLimits::default().verify_timeout.into())]
+    verify_timeout: humantime::Duration,
 }
 
 #[derive(Args)]
@@ -128,6 +132,7 @@ impl SendArgs {
                 retransmit_passes: self.retransmit_passes,
                 retransmit_timeout: self.retransmit_timeout.into(),
                 nack_collection_timeout: self.nack_timeout.into(),
+                verify_timeout: self.verify_timeout.into(),
             },
         }
     }
@@ -201,6 +206,8 @@ mod tests {
             "250ms",
             "--nack-timeout",
             "30ms",
+            "--verify-timeout",
+            "2h",
         ])
         .unwrap();
 
@@ -210,6 +217,7 @@ mod tests {
                 assert_eq!(args.retransmit_passes, 4);
                 assert_eq!(*args.retransmit_timeout, Duration::from_millis(250));
                 assert_eq!(*args.nack_timeout, Duration::from_millis(30));
+                assert_eq!(*args.verify_timeout, Duration::from_secs(2 * 60 * 60));
             }
             Cmd::Recv { .. } => panic!("expected send subcommand"),
         }
@@ -226,6 +234,7 @@ mod tests {
                 assert_eq!(args.retransmit_passes, defaults.retransmit_passes);
                 assert_eq!(*args.retransmit_timeout, defaults.retransmit_timeout);
                 assert_eq!(*args.nack_timeout, defaults.nack_collection_timeout);
+                assert_eq!(*args.verify_timeout, defaults.verify_timeout);
             }
             Cmd::Recv { .. } => panic!("expected send subcommand"),
         }
