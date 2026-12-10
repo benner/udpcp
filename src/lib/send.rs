@@ -259,6 +259,7 @@ fn collect_feedback(
     let mut missing: Vec<u32> = Vec::new();
     let mut buf = [0u8; MAX_UDP_PAYLOAD];
     let mut deadline = Instant::now() + limits.retransmit_timeout;
+    let mut verify_deadline: Option<Instant> = None;
 
     loop {
         let now = Instant::now();
@@ -290,7 +291,18 @@ fn collect_feedback(
                         deadline = Instant::now() + limits.nack_collection_timeout;
                     }
                     PacketType::Ack if missing.is_empty() => {
-                        deadline = Instant::now() + limits.retransmit_timeout;
+                        let now = Instant::now();
+                        if now >= *verify_deadline.get_or_insert(now + limits.verify_timeout) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!(
+                                    "receiver still verifying after {:?}",
+                                    limits.verify_timeout
+                                ),
+                            ));
+                        }
+
+                        deadline = now + limits.retransmit_timeout;
                     }
                     _ => {}
                 }
@@ -613,6 +625,34 @@ mod tests {
     }
 
     #[test]
+    fn collect_feedback_stops_waiting_after_the_verify_timeout() {
+        let sender_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender_addr = sender_sock.local_addr().unwrap();
+        let receiver_addr = receiver_sock.local_addr().unwrap();
+        let limits = SendLimits {
+            retransmit_timeout: Duration::from_millis(300),
+            verify_timeout: Duration::from_millis(250),
+            ..SendLimits::default()
+        };
+
+        let stuck_receiver = std::thread::spawn(move || {
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(100));
+                send_control(&receiver_sock, sender_addr, PacketType::Ack, 0).unwrap();
+            }
+        });
+
+        let err = collect_feedback(&sender_sock, receiver_addr, limits)
+            .err()
+            .unwrap();
+        stuck_receiver.join().unwrap();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("still verifying"), "got: {err}");
+    }
+
+    #[test]
     fn handshake_survives_junk_before_ack() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -756,6 +796,7 @@ mod tests {
                 retransmit_passes: 2,
                 retransmit_timeout: Duration::from_millis(100),
                 nack_collection_timeout: Duration::from_millis(50),
+                verify_timeout: Duration::from_secs(1),
             },
         };
 

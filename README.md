@@ -73,6 +73,7 @@ stateDiagram-v2
     Blasting --> Feedback : queue drained → DONE sent
     Feedback --> Blasting : NACK — retransmit missing chunks
     Feedback --> Feedback : ACK — receiver is verifying, keep waiting
+    Feedback --> [*] : still verifying after --verify-timeout
     Feedback --> [*] : FIN received ✓
     Feedback --> [*] : 60 passes exhausted
 ```
@@ -167,6 +168,7 @@ Every flag belongs to the subcommand it affects and goes after it, e.g.
 | `--retransmit-passes` | 60 | Blast/NACK passes before giving up |
 | `--retransmit-timeout` | 3s | Per-attempt wait for ACK/feedback |
 | `--nack-timeout` | 500ms | Extra wait after first NACK to batch more |
+| `--verify-timeout` | 10m | Longest wait for the receiver to verify the file after the last chunk |
 
 `recv` flags:
 
