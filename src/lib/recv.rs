@@ -342,32 +342,23 @@ impl<'a> ReceiveState<'a> {
             .max(Duration::from_millis(1))
     }
 
-    fn on_idle_tick(
+    fn nack_due_gaps(
         &mut self,
         sock: &UdpSocket,
         addr: SocketAddr,
-        last_data_at: Instant,
         last_nack_at: Option<Instant>,
-        limits: RecvLimits,
-    ) -> io::Result<TickOutcome> {
+        holdoff: Duration,
+    ) -> io::Result<Option<Instant>> {
         let now = Instant::now();
-
-        if now.duration_since(last_data_at) >= limits.idle_timeout {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "idle timeout: sender disappeared",
-            ));
+        let due = self
+            .next_nack_deadline(holdoff, last_nack_at)
+            .is_some_and(|deadline| now >= deadline);
+        if !due {
+            return Ok(None);
         }
 
-        if self
-            .next_nack_deadline(limits.nack_holdoff, last_nack_at)
-            .is_some_and(|d| now >= d)
-        {
-            self.nack_gaps(sock, addr)?;
-            return Ok(TickOutcome::Nacked(now));
-        }
-
-        Ok(TickOutcome::Waiting)
+        self.nack_gaps(sock, addr)?;
+        Ok(Some(now))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -414,17 +405,23 @@ enum DoneOutcome {
     Complete,
 }
 
-enum TickOutcome {
-    Waiting,
-    Nacked(Instant),
-}
-
 impl Drop for ReceiveState<'_> {
     fn drop(&mut self) {
         // Clean up the sibling tmp on abandoned receives (idle timeout, error).
         // After finalize() the tmp has already been renamed, so this is a no-op.
         let _ = fs::remove_file(&self.tmp_path);
     }
+}
+
+fn check_idle(last_data_at: Instant, idle_timeout: Duration) -> io::Result<()> {
+    if last_data_at.elapsed() >= idle_timeout {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "idle timeout: sender disappeared",
+        ));
+    }
+
+    Ok(())
 }
 
 fn linger(
@@ -520,6 +517,22 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
     let mut last_nack_at: Option<Instant> = None;
 
     'transfer: loop {
+        if let (Some(ctx), Some(sndr)) = (&mut state, sender) {
+            match ctx.nack_due_gaps(sock, sndr, last_nack_at, limits.nack_holdoff) {
+                Ok(Some(at)) => last_nack_at = Some(at),
+                Ok(None) => {}
+                Err(e) => abandon_transfer(
+                    e,
+                    serve,
+                    reporter,
+                    sock,
+                    &mut state,
+                    &mut sender,
+                    &mut last_nack_at,
+                )?,
+            }
+        }
+
         if let Some(ctx) = &state {
             let timeout = ctx.read_timeout(last_data_at, last_nack_at, limits);
             sock.set_read_timeout(Some(timeout))?;
@@ -527,16 +540,10 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
 
         let (n, from) = match sock.recv_from(&mut buf) {
             Err(e) if is_timeout(&e) => {
-                let tick = match (&mut state, sender) {
-                    (Some(ctx), Some(sndr)) => {
-                        ctx.on_idle_tick(sock, sndr, last_data_at, last_nack_at, limits)
-                    }
-                    _ => Ok(TickOutcome::Waiting),
-                };
-                match tick {
-                    Ok(TickOutcome::Nacked(at)) => last_nack_at = Some(at),
-                    Ok(TickOutcome::Waiting) => {}
-                    Err(e) => abandon_transfer(
+                if state.is_some()
+                    && let Err(e) = check_idle(last_data_at, limits.idle_timeout)
+                {
+                    abandon_transfer(
                         e,
                         serve,
                         reporter,
@@ -544,7 +551,7 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
                         &mut state,
                         &mut sender,
                         &mut last_nack_at,
-                    )?,
+                    )?;
                 }
                 continue;
             }
@@ -1533,6 +1540,49 @@ mod tests {
         let nack_bytes = drain_nack_bytes(&client);
         assert!(nack_bytes > 0, "the gap below the frontier must be NACKed");
         assert!(nack_bytes <= sent_bytes * NACK_AMPLIFICATION_LIMIT);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn gap_is_nacked_while_packets_keep_arriving() {
+        let dir = tempdir().unwrap();
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        send_one_byte_chunk_init(&client, recv_addr);
+        client.set_nonblocking(true).unwrap();
+
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let mut nacked_mid_blast = false;
+        let blast_end = Instant::now() + Duration::from_millis(500);
+
+        while Instant::now() < blast_end && !nacked_mid_blast {
+            send_packet(
+                &client,
+                recv_addr,
+                &PacketHeader {
+                    packet_type: PacketType::Data,
+                    seq: 1,
+                    payload_len: 1,
+                },
+                &[0u8],
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+
+            nacked_mid_blast = client.recv_from(&mut buf).is_ok_and(|(n, _)| {
+                decode_header(&buf[..n]).unwrap().packet_type == PacketType::Nack
+            });
+        }
+
+        assert!(
+            nacked_mid_blast,
+            "a steady packet stream must not postpone the gap NACK"
+        );
 
         let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
