@@ -50,6 +50,7 @@ sequenceDiagram
             R->>S: NACK(missing seq list)
         else all received
             Note over R: SHA-256 verify → atomic write
+            R-->>S: ACK every 1 s while verifying
             R->>S: FIN
             S->>R: FIN_ACK
         end
@@ -71,6 +72,7 @@ stateDiagram-v2
     Blasting --> Blasting : NACK drained mid-blast → requeue
     Blasting --> Feedback : queue drained → DONE sent
     Feedback --> Blasting : NACK — retransmit missing chunks
+    Feedback --> Feedback : ACK — receiver is verifying, keep waiting
     Feedback --> [*] : FIN received ✓
     Feedback --> [*] : 60 passes exhausted
 ```
@@ -107,7 +109,7 @@ Packet types:
 | Value | Name | Direction | `seq` | Payload |
 | ----- | ---- | --------- | ----- | ------- |
 | 1 | `INIT` | S → R | 0 | File metadata (see below) |
-| 2 | `ACK` | R → S | 0 | — |
+| 2 | `ACK` | R → S | 0 | — (answers `INIT`; repeated every 1 s while verifying) |
 | 3 | `DATA` | S → R | chunk index | Chunk bytes |
 | 4 | `DONE` | S → R | total chunks | — |
 | 5 | `NACK` | R → S | missing count | Missing chunk indices (4 B BE each) |

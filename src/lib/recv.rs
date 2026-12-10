@@ -10,6 +10,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -395,7 +396,7 @@ impl<'a> ReceiveState<'a> {
             return Ok(DoneOutcome::Incomplete);
         }
 
-        self.flush()?;
+        with_keepalive(sock, addr, FINALIZE_KEEPALIVE_INTERVAL, || self.flush())?;
         Ok(DoneOutcome::Complete)
     }
 }
@@ -422,6 +423,28 @@ fn check_idle(last_data_at: Instant, idle_timeout: Duration) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn with_keepalive<T>(
+    sock: &UdpSocket,
+    addr: SocketAddr,
+    interval: Duration,
+    work: impl FnOnce() -> T,
+) -> T {
+    let (work_finished, wait_for_work) = mpsc::channel::<()>();
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while wait_for_work.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
+                let _ = send_control(sock, addr, PacketType::Ack, 0);
+            }
+        });
+
+        let result = work();
+        drop(work_finished);
+
+        result
+    })
 }
 
 fn linger(
@@ -1586,5 +1609,33 @@ mod tests {
 
         let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn keepalive_acks_flow_only_while_the_work_runs() {
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_addr = client.local_addr().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let result = with_keepalive(&recv_sock, client_addr, Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(180));
+            7
+        });
+        assert_eq!(result, 7);
+
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let mut acks = 0;
+        while let Ok((n, _)) = client.recv_from(&mut buf) {
+            assert!(decode_header(&buf[..n]).unwrap().packet_type == PacketType::Ack);
+            acks += 1;
+        }
+
+        assert!(
+            (1..=3).contains(&acks),
+            "expected up to one ACK per 50 ms of a 180 ms job, got {acks}"
+        );
     }
 }
