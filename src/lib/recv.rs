@@ -517,6 +517,22 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
     let mut last_nack_at: Option<Instant> = None;
 
     'transfer: loop {
+        if let (Some(ctx), Some(sndr)) = (&mut state, sender) {
+            match ctx.nack_due_gaps(sock, sndr, last_nack_at, limits.nack_holdoff) {
+                Ok(Some(at)) => last_nack_at = Some(at),
+                Ok(None) => {}
+                Err(e) => abandon_transfer(
+                    e,
+                    serve,
+                    reporter,
+                    sock,
+                    &mut state,
+                    &mut sender,
+                    &mut last_nack_at,
+                )?,
+            }
+        }
+
         if let Some(ctx) = &state {
             let timeout = ctx.read_timeout(last_data_at, last_nack_at, limits);
             sock.set_read_timeout(Some(timeout))?;
@@ -524,17 +540,10 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
 
         let (n, from) = match sock.recv_from(&mut buf) {
             Err(e) if is_timeout(&e) => {
-                let nacked_at = match (&mut state, sender) {
-                    (Some(ctx), Some(sndr)) => check_idle(last_data_at, limits.idle_timeout)
-                        .and_then(|()| {
-                            ctx.nack_due_gaps(sock, sndr, last_nack_at, limits.nack_holdoff)
-                        }),
-                    _ => Ok(None),
-                };
-                match nacked_at {
-                    Ok(Some(at)) => last_nack_at = Some(at),
-                    Ok(None) => {}
-                    Err(e) => abandon_transfer(
+                if state.is_some()
+                    && let Err(e) = check_idle(last_data_at, limits.idle_timeout)
+                {
+                    abandon_transfer(
                         e,
                         serve,
                         reporter,
@@ -542,7 +551,7 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
                         &mut state,
                         &mut sender,
                         &mut last_nack_at,
-                    )?,
+                    )?;
                 }
                 continue;
             }
@@ -1531,6 +1540,49 @@ mod tests {
         let nack_bytes = drain_nack_bytes(&client);
         assert!(nack_bytes > 0, "the gap below the frontier must be NACKed");
         assert!(nack_bytes <= sent_bytes * NACK_AMPLIFICATION_LIMIT);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn gap_is_nacked_while_packets_keep_arriving() {
+        let dir = tempdir().unwrap();
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        send_one_byte_chunk_init(&client, recv_addr);
+        client.set_nonblocking(true).unwrap();
+
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let mut nacked_mid_blast = false;
+        let blast_end = Instant::now() + Duration::from_millis(500);
+
+        while Instant::now() < blast_end && !nacked_mid_blast {
+            send_packet(
+                &client,
+                recv_addr,
+                &PacketHeader {
+                    packet_type: PacketType::Data,
+                    seq: 1,
+                    payload_len: 1,
+                },
+                &[0u8],
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+
+            nacked_mid_blast = client.recv_from(&mut buf).is_ok_and(|(n, _)| {
+                decode_header(&buf[..n]).unwrap().packet_type == PacketType::Nack
+            });
+        }
+
+        assert!(
+            nacked_mid_blast,
+            "a steady packet stream must not postpone the gap NACK"
+        );
 
         let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
