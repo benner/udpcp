@@ -247,17 +247,11 @@ impl<'a> ReceiveState<'a> {
         self.count < self.frontier
     }
 
-    fn collect_missing(&self, upto: u32) -> Vec<u32> {
-        let upto = upto.min(self.total);
-        let mut missing = Vec::new();
-
-        for seq in 0..upto {
-            if !self.is_received(seq) {
-                missing.push(seq);
-            }
-        }
-
-        missing
+    fn collect_missing(&self, upto: u32, limit: usize) -> Vec<u32> {
+        (0..upto.min(self.total))
+            .filter(|&seq| !self.is_received(seq))
+            .take(limit)
+            .collect()
     }
 
     fn emit_nacks(&self, sock: &UdpSocket, addr: SocketAddr, missing: &[u32]) -> io::Result<()> {
@@ -279,10 +273,11 @@ impl<'a> ReceiveState<'a> {
     }
 
     fn send_nacks(&self, sock: &UdpSocket, addr: SocketAddr) -> io::Result<()> {
-        let missing = self.collect_missing(self.total);
         self.reporter.report(TransferEvent::MissingChunks {
-            count: missing.len(),
+            count: (self.total - self.count) as usize,
         });
+
+        let missing = self.collect_missing(self.total, usize::MAX);
 
         self.emit_nacks(sock, addr, missing.as_slice())
     }
@@ -301,7 +296,7 @@ impl<'a> ReceiveState<'a> {
     }
 
     fn nack_gaps(&self, sock: &UdpSocket, addr: SocketAddr) -> io::Result<()> {
-        let missing = self.collect_missing(self.frontier);
+        let missing = self.collect_missing(self.frontier, usize::MAX);
         if missing.is_empty() {
             return Ok(());
         }
