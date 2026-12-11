@@ -264,7 +264,7 @@ impl<'a> ReceiveState<'a> {
     }
 
     fn nacks_per_packet(&self) -> usize {
-        MAX_NACKS_PER_PACKET
+        (self.chunk_size as usize / SEQUENCE_BYTES).max(1)
     }
 
     fn affordable_nacks(&self) -> usize {
@@ -1477,11 +1477,19 @@ mod tests {
     }
 
     fn send_one_byte_chunk_init(client: &UdpSocket, recv_addr: SocketAddr) -> usize {
+        send_hashless_init(client, recv_addr, u64::from(SPOOFED_CHUNK_COUNT), 1)
+    }
+
+    fn send_hashless_init(
+        client: &UdpSocket,
+        recv_addr: SocketAddr,
+        size: u64,
+        chunk_size: u32,
+    ) -> usize {
         let mut init = vec![0u8; NAME_OFFSET + 1];
         init[0] = ProtocolVersion::V1 as u8;
-        init[SIZE_OFFSET..CHUNK_SIZE_OFFSET]
-            .copy_from_slice(&u64::from(SPOOFED_CHUNK_COUNT).to_be_bytes());
-        init[CHUNK_SIZE_OFFSET..HASH_OFFSET].copy_from_slice(&1u32.to_be_bytes());
+        init[SIZE_OFFSET..CHUNK_SIZE_OFFSET].copy_from_slice(&size.to_be_bytes());
+        init[CHUNK_SIZE_OFFSET..HASH_OFFSET].copy_from_slice(&chunk_size.to_be_bytes());
         init[NAME_OFFSET] = b'd';
         send_packet(
             client,
@@ -1529,8 +1537,9 @@ mod tests {
         sent_bytes += HEADER_SIZE;
 
         let first_round = drain_nack_bytes(&client);
-        let affordable = (sent_bytes * NACK_AMPLIFICATION_LIMIT - HEADER_SIZE) / SEQUENCE_BYTES;
-        assert_eq!(first_round, HEADER_SIZE + affordable * SEQUENCE_BYTES);
+        let single_nack_packet_size = HEADER_SIZE + SEQUENCE_BYTES;
+        let affordable_packets = sent_bytes * NACK_AMPLIFICATION_LIMIT / single_nack_packet_size;
+        assert_eq!(first_round, affordable_packets * single_nack_packet_size);
 
         send_control(&client, recv_addr, PacketType::Done, SPOOFED_CHUNK_COUNT).unwrap();
         sent_bytes += HEADER_SIZE;
@@ -1538,6 +1547,46 @@ mod tests {
         let second_round = drain_nack_bytes(&client);
         assert!(second_round > 0, "more received bytes must buy more NACKs");
         assert!(first_round + second_round <= sent_bytes * NACK_AMPLIFICATION_LIMIT);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn nack_packets_are_no_larger_than_a_data_packet() {
+        const CHUNK_SIZE: u32 = 8;
+        const CHUNK_COUNT: u32 = 5;
+
+        let dir = tempdir().unwrap();
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+
+        send_hashless_init(
+            &client,
+            recv_addr,
+            u64::from(CHUNK_SIZE * CHUNK_COUNT),
+            CHUNK_SIZE,
+        );
+        send_control(&client, recv_addr, PacketType::Done, CHUNK_COUNT).unwrap();
+
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let mut nacked = Vec::new();
+        let mut packets = 0;
+
+        while let Ok((n, _)) = client.recv_from(&mut buf) {
+            let header = decode_header(&buf[..n]).unwrap();
+            assert!(header.packet_type == PacketType::Nack);
+            assert!(n <= HEADER_SIZE + CHUNK_SIZE as usize);
+
+            decode_nack_payload(header.seq as usize, &buf[HEADER_SIZE..n], &mut nacked);
+            packets += 1;
+        }
+
+        assert_eq!(nacked, (0..CHUNK_COUNT).collect::<Vec<u32>>());
+        assert_eq!(packets, 3);
 
         let err = handle.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);

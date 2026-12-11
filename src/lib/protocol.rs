@@ -18,7 +18,6 @@ pub(crate) const HEADER_SIZE: usize = 7; // typ(1) | seq(4) | pay_len(2)
 pub(crate) const MAX_UDP_PAYLOAD: usize = 65507;
 pub(crate) const MAX_CHUNK_SIZE: u32 = (MAX_UDP_PAYLOAD - HEADER_SIZE) as u32;
 pub(crate) const SEQUENCE_BYTES: usize = 4;
-pub(crate) const MAX_NACKS_PER_PACKET: usize = (MAX_UDP_PAYLOAD - HEADER_SIZE) / SEQUENCE_BYTES;
 pub(crate) const NACK_AMPLIFICATION_LIMIT: usize = 3;
 
 // INIT payload: version(u8) | size(u64) | chunk_sz(u32) | hash(32) | name(NUL)
