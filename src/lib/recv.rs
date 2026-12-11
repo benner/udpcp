@@ -263,11 +263,17 @@ impl<'a> ReceiveState<'a> {
             .saturating_add(datagram_len.saturating_mul(NACK_AMPLIFICATION_LIMIT));
     }
 
-    fn affordable_nacks(&self) -> usize {
-        let full_packets = self.nack_budget / FULL_NACK_PACKET_SIZE;
-        let partial_packet = self.nack_budget % FULL_NACK_PACKET_SIZE;
+    fn nacks_per_packet(&self) -> usize {
+        MAX_NACKS_PER_PACKET
+    }
 
-        full_packets * MAX_NACKS_PER_PACKET
+    fn affordable_nacks(&self) -> usize {
+        let nacks_per_packet = self.nacks_per_packet();
+        let full_packet_size = HEADER_SIZE + nacks_per_packet * SEQUENCE_BYTES;
+        let full_packets = self.nack_budget / full_packet_size;
+        let partial_packet = self.nack_budget % full_packet_size;
+
+        full_packets * nacks_per_packet
             + partial_packet.saturating_sub(HEADER_SIZE) / SEQUENCE_BYTES
     }
 
@@ -277,7 +283,7 @@ impl<'a> ReceiveState<'a> {
         addr: SocketAddr,
         missing: &[u32],
     ) -> io::Result<()> {
-        for batch in missing.chunks(MAX_NACKS_PER_PACKET) {
+        for batch in missing.chunks(self.nacks_per_packet()) {
             let payload = encode_nack_payload(batch);
             self.nack_budget = self.nack_budget.saturating_sub(HEADER_SIZE + payload.len());
             send_packet(
