@@ -268,6 +268,12 @@ Oversized chunks fragment silently — fragmented UDP datagrams are frequently
 dropped by firewalls and NAT devices, causing unnecessary retransmit passes with
 no indication of why. The `--chunk` flag tunes this per path without recompiling.
 
+The receiver sizes its NACK packets from the chunk size the sender announces:
+with a chunk of 4 bytes or more, a NACK is never larger than a `DATA` packet
+of the same transfer, and a longer list of missing chunks is split over
+several NACKs. A `--chunk` that fits the path therefore keeps the return
+traffic unfragmented too.
+
 > **Planned**: MTU auto-detection (query the outbound interface at send time) and
 > chunk-size negotiation (receiver advertises its limit in the ACK packet).
 
