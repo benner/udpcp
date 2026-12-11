@@ -865,6 +865,19 @@ mod tests {
     }
 
     #[test]
+    fn init_at_the_chunk_limit_accepted() {
+        let mut payload = vec![0u8; NAME_OFFSET + 2];
+        payload[0] = ProtocolVersion::V1 as u8;
+        payload[SIZE_OFFSET..CHUNK_SIZE_OFFSET].copy_from_slice(&MAX_TOTAL_CHUNKS.to_be_bytes());
+        payload[CHUNK_SIZE_OFFSET..HASH_OFFSET].copy_from_slice(&1u32.to_be_bytes());
+        payload[NAME_OFFSET] = b'x';
+
+        let init = parse_init(&payload, None).unwrap();
+
+        assert_eq!(u64::from(init.total), MAX_TOTAL_CHUNKS);
+    }
+
+    #[test]
     fn init_traversal_filename_rejected() {
         // ".." has no final path component, so the derived output name is empty.
         let payload = make_init_payload(b"..");
