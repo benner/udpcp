@@ -18,7 +18,7 @@ packages for x86\_64 and aarch64 Linux.
 ## Architecture
 
 ```mermaid
-graph LR
+graph TB
     subgraph Sender
         F[File] --> H[SHA-256]
         H --> B[Chunk blaster]
@@ -27,7 +27,7 @@ graph LR
         A[Chunk assembler] --> V[SHA-256 verify]
         V --> O[Output file]
     end
-    B -->|"DATA chunks (UDP)"| A
+    B -->|"DATA (UDP)"| A
     A -->|"ACK / NACK / FIN (UDP)"| B
 ```
 
@@ -84,16 +84,24 @@ stateDiagram-v2
 stateDiagram-v2
     [*] --> Waiting
     Waiting --> Receiving : valid INIT
-    Receiving --> Receiving : DATA stored
-    Receiving --> Receiving : gap past holdoff → NACK
-    Receiving --> Receiving : DONE + incomplete → NACK
-    Receiving --> Linger : DONE + complete → SHA-256 OK, FIN sent
-    Receiving --> [*] : failed — 30 s idle, write or send error, SHA-256 mismatch
+    Receiving --> Receiving : DATA stored, gaps → NACK
+    Receiving --> Linger : complete → FIN sent
+    Receiving --> [*] : failed
     Receiving --> Waiting : failed [--serve]
-    Linger --> Linger : DONE received → re-FIN, reset window
-    Linger --> [*] : FIN_ACK, or 15 s idle (no --serve)
-    Linger --> Waiting : FIN_ACK, or 15 s idle [--serve]
+    Linger --> Linger : DONE → re-FIN
+    Linger --> [*] : FIN_ACK or idle
+    Linger --> Waiting : same [--serve]
 ```
+
+- **gaps → NACK**: a gap is NACKed once it has persisted past
+  `--nack-holdoff`, and again on a `DONE` while chunks are still missing.
+- **complete → FIN sent**: a `DONE` with every chunk stored; the file passes
+  the SHA-256 check before `FIN` goes out.
+- **failed**: 30 s idle, a write or send error, or a SHA-256 mismatch.
+- **DONE → re-FIN**: a repeated `DONE` means the `FIN` was lost, so it is
+  sent again and the linger window restarts.
+- **FIN_ACK or idle**: linger ends on `FIN_ACK`, or after 15 s without a
+  `DONE`.
 
 ### Wire format
 
