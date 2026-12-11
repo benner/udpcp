@@ -243,8 +243,8 @@ impl<'a> ReceiveState<'a> {
     }
 
     fn collect_missing(&self, upto: u32, limit: usize) -> Vec<u32> {
-        (0..upto.min(self.total))
-            .filter(|&seq| !self.received.contains(seq))
+        self.received
+            .absent_below(upto.min(self.total))
             .take(limit)
             .collect()
     }
