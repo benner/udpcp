@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::chunk_set::ChunkSet;
 use crate::protocol::*;
 use crate::report::{TransferEvent, TransferReporter};
 
@@ -28,8 +29,9 @@ struct SendSession<'a> {
 }
 
 struct Blast {
-    pending: VecDeque<u32>,
-    queued: HashSet<u32>,
+    next_fresh: u32,
+    retransmits: VecDeque<u32>,
+    queued_retransmits: ChunkSet,
     total_chunks: u32,
     chunk_buf: Vec<u8>,
     verify_buf: Vec<u8>,
@@ -39,12 +41,10 @@ struct Blast {
 
 impl Blast {
     fn new(chunk_size: u32, version: ProtocolVersion, total_chunks: u32) -> Self {
-        let pending: VecDeque<u32> = (0..total_chunks).collect();
-        let queued: HashSet<u32> = pending.iter().copied().collect();
-
         Blast {
-            pending,
-            queued,
+            next_fresh: 0,
+            retransmits: VecDeque::new(),
+            queued_retransmits: ChunkSet::new(total_chunks),
             total_chunks,
             chunk_buf: vec![0u8; chunk_size as usize],
             verify_buf: if version.verifies() {
@@ -57,14 +57,32 @@ impl Blast {
         }
     }
 
-    fn chunk_exists(&self, seq: u32) -> bool {
-        seq < self.total_chunks
+    fn already_sent_once(&self, seq: u32) -> bool {
+        seq < self.next_fresh
+    }
+
+    fn pending_count(&self) -> usize {
+        (self.total_chunks - self.next_fresh) as usize + self.retransmits.len()
+    }
+
+    fn next_chunk(&mut self) -> Option<u32> {
+        if self.next_fresh < self.total_chunks {
+            let seq = self.next_fresh;
+            self.next_fresh += 1;
+
+            return Some(seq);
+        }
+
+        let seq = self.retransmits.pop_front()?;
+        self.queued_retransmits.remove(seq);
+
+        Some(seq)
     }
 
     fn enqueue(&mut self, missing: &[u32]) {
         for &seq in missing {
-            if self.chunk_exists(seq) && self.queued.insert(seq) {
-                self.pending.push_back(seq);
+            if self.already_sent_once(seq) && self.queued_retransmits.insert(seq) {
+                self.retransmits.push_back(seq);
             }
         }
     }
@@ -208,13 +226,12 @@ impl SendSession<'_> {
     ) -> io::Result<bool> {
         let mut since_drain = 0;
 
-        while let Some(seq) = blast.pending.pop_front() {
-            blast.queued.remove(&seq);
+        while let Some(seq) = blast.next_chunk() {
             self.send_one(f, seq, &mut blast.chunk_buf, &mut blast.verify_buf)?;
 
             blast.progress_done = blast
                 .progress_done
-                .max(self.total_chunks - blast.pending.len() as u32);
+                .max(self.total_chunks - blast.pending_count() as u32);
             reporter.report(TransferEvent::Progress {
                 done: blast.progress_done,
                 total: self.total_chunks,
@@ -223,7 +240,7 @@ impl SendSession<'_> {
             });
 
             if let Some(d) = self.delay
-                && !blast.pending.is_empty()
+                && blast.pending_count() > 0
             {
                 std::thread::sleep(d);
             }
@@ -407,7 +424,7 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
     let mut blast = Blast::new(chunk_size, version, total_chunks);
     let start = Instant::now();
     let mut pass = 1;
-    announce_pass(pass, blast.pending.len());
+    announce_pass(pass, blast.pending_count());
 
     loop {
         if session.send_pending(&mut f, &mut blast, reporter, receiver_addr, start)? {
@@ -430,7 +447,7 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
                     )));
                 }
                 blast.enqueue(&missing);
-                announce_pass(pass, blast.pending.len());
+                announce_pass(pass, blast.pending_count());
             }
         }
     }
@@ -812,8 +829,7 @@ mod tests {
 
     fn drained_blast(total_chunks: u32) -> Blast {
         let mut blast = Blast::new(1400, ProtocolVersion::V1, total_chunks);
-        blast.pending.clear();
-        blast.queued.clear();
+        blast.next_fresh = total_chunks;
 
         blast
     }
@@ -824,7 +840,35 @@ mod tests {
 
         blast.enqueue(&[2, 4, u32::MAX]);
 
-        assert_eq!(blast.pending.iter().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            blast.retransmits.iter().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn fresh_chunks_go_out_before_retransmits() {
+        let mut blast = Blast::new(1400, ProtocolVersion::V1, 4);
+        assert_eq!(blast.next_chunk(), Some(0));
+        assert_eq!(blast.next_chunk(), Some(1));
+
+        blast.enqueue(&[0, 3]);
+
+        assert_eq!(blast.pending_count(), 3);
+        let order: Vec<u32> = std::iter::from_fn(|| blast.next_chunk()).collect();
+        assert_eq!(order, vec![2, 3, 0]);
+    }
+
+    #[test]
+    fn sent_retransmit_can_be_requested_again() {
+        let mut blast = drained_blast(4);
+        blast.enqueue(&[1]);
+        assert_eq!(blast.next_chunk(), Some(1));
+
+        blast.enqueue(&[1]);
+
+        assert_eq!(blast.next_chunk(), Some(1));
+        assert_eq!(blast.next_chunk(), None);
     }
 
     #[test]
@@ -856,7 +900,7 @@ mod tests {
 
         assert!(!fin, "no FIN was sent");
         assert_eq!(
-            blast.pending.iter().copied().collect::<Vec<_>>(),
+            blast.retransmits.iter().copied().collect::<Vec<_>>(),
             vec![1, 3]
         );
 
@@ -876,7 +920,7 @@ mod tests {
         blast.drain_feedback(&sender, receiver_addr).unwrap();
 
         assert_eq!(
-            blast.pending.iter().copied().collect::<Vec<_>>(),
+            blast.retransmits.iter().copied().collect::<Vec<_>>(),
             vec![1, 3]
         );
     }
@@ -908,7 +952,10 @@ mod tests {
         let mut blast = drained_blast(4);
         blast.drain_feedback(&sender, receiver_addr).unwrap();
 
-        assert_eq!(blast.pending.iter().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            blast.retransmits.iter().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
     }
 
     #[test]

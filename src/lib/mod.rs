@@ -3,6 +3,7 @@
 
 //! UDP file copy — blast-and-NACK protocol with SHA-256 integrity.
 
+mod chunk_set;
 mod protocol;
 mod recv;
 mod report;
