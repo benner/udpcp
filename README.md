@@ -188,6 +188,7 @@ Every flag belongs to the subcommand it affects and goes after it, e.g.
 | `--linger` | 15s | How long to re-send FIN after transfer |
 | `--idle-timeout` | 30s | How long to wait for the next packet before declaring the sender gone |
 | `--nack-holdoff` | 20ms | How long a gap may persist before it is NACKed, to absorb reordering |
+| `--nack-size` | sender's chunk size | Bytes of missing-chunk list per NACK packet (4–65500), counted like `--chunk` |
 
 Duration flags accept a unit suffix (`20ms`, `3s`, `2m`); a bare number is
 rejected. Raise `--idle-timeout` when a bandwidth-limited sender may pause
@@ -273,6 +274,11 @@ with a chunk of 4 bytes or more, a NACK is never larger than a `DATA` packet
 of the same transfer, and a longer list of missing chunks is split over
 several NACKs. A `--chunk` that fits the path therefore keeps the return
 traffic unfragmented too.
+
+When the path back to the sender has a smaller MTU than the forward path, set
+the receiver's `--nack-size` instead of relying on the sender's chunk size. It
+counts bytes the way `--chunk` does, so `--nack-size 980` makes NACK packets
+as large as the `DATA` packets of `--chunk 980`.
 
 > **Planned**: MTU auto-detection (query the outbound interface at send time) and
 > chunk-size negotiation (receiver advertises its limit in the ACK packet).

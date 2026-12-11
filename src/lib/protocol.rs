@@ -75,6 +75,7 @@ impl Default for SendLimits {
 pub struct RecvLimits {
     pub idle_timeout: Duration,
     pub nack_holdoff: Duration,
+    pub nack_size: Option<u32>,
 }
 
 impl Default for RecvLimits {
@@ -82,6 +83,7 @@ impl Default for RecvLimits {
         RecvLimits {
             idle_timeout: RECEIVER_IDLE_TIMEOUT,
             nack_holdoff: NACK_HOLDOFF,
+            nack_size: None,
         }
     }
 }
@@ -271,6 +273,17 @@ pub fn validate_chunk_size(chunk_size: u32, version: ProtocolVersion) -> Result<
     Ok(())
 }
 
+pub fn validate_nack_size(nack_size: u32) -> Result<(), String> {
+    if nack_size < SEQUENCE_BYTES as u32 || nack_size > MAX_CHUNK_SIZE {
+        return Err(format!(
+            "NACK size must be in [{}, {}]",
+            SEQUENCE_BYTES, MAX_CHUNK_SIZE
+        ));
+    }
+
+    Ok(())
+}
+
 pub(crate) fn file_hash(f: &mut File) -> io::Result<[u8; SHA256_DIGEST_SIZE]> {
     f.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
@@ -337,5 +350,17 @@ mod tests {
         let max_v2 = MAX_CHUNK_SIZE - SHA256_DIGEST_SIZE as u32;
         assert!(validate_chunk_size(max_v2, ProtocolVersion::V2).is_ok());
         assert!(validate_chunk_size(max_v2 + 1, ProtocolVersion::V2).is_err());
+    }
+
+    #[test]
+    fn nack_size_needs_room_for_one_sequence_number() {
+        assert!(validate_nack_size(SEQUENCE_BYTES as u32 - 1).is_err());
+        assert!(validate_nack_size(SEQUENCE_BYTES as u32).is_ok());
+    }
+
+    #[test]
+    fn nack_size_stops_at_the_largest_datagram() {
+        assert!(validate_nack_size(MAX_CHUNK_SIZE).is_ok());
+        assert!(validate_nack_size(MAX_CHUNK_SIZE + 1).is_err());
     }
 }

@@ -28,6 +28,7 @@ struct ReceiveState<'a> {
     total: u32,
     size: u64,
     chunk_size: u32,
+    nack_size: u32,
     hash: [u8; SHA256_DIGEST_SIZE],
     count: u32,
     start: Instant,
@@ -127,6 +128,7 @@ impl<'a> ReceiveState<'a> {
         payload: &[u8],
         out: Option<&str>,
         reporter: &'a dyn TransferReporter,
+        nack_size: Option<u32>,
     ) -> Result<Self, String> {
         let InitHeader {
             version,
@@ -168,6 +170,7 @@ impl<'a> ReceiveState<'a> {
             total,
             size,
             chunk_size,
+            nack_size: nack_size.unwrap_or(chunk_size),
             hash,
             count: 0,
             start: Instant::now(),
@@ -264,7 +267,7 @@ impl<'a> ReceiveState<'a> {
     }
 
     fn nacks_per_packet(&self) -> usize {
-        (self.chunk_size as usize / SEQUENCE_BYTES).max(1)
+        (self.nack_size as usize / SEQUENCE_BYTES).max(1)
     }
 
     fn affordable_nacks(&self) -> usize {
@@ -535,6 +538,11 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
         limits,
     } = config;
 
+    if let Some(nack_size) = limits.nack_size {
+        validate_nack_size(nack_size)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
+
     reporter.report(TransferEvent::Listening {
         addr: sock.local_addr()?,
     });
@@ -608,7 +616,7 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
             PacketType::Init => {
                 if state.is_none() {
                     let payload = &buf[HEADER_SIZE..payload_end];
-                    match ReceiveState::new(payload, out, reporter) {
+                    match ReceiveState::new(payload, out, reporter, limits.nack_size) {
                         Err(e) => {
                             reporter.report(TransferEvent::BadInit { reason: &e });
                             continue;
@@ -757,7 +765,7 @@ mod tests {
         payload[9..13].copy_from_slice(&DEFAULT_CHUNK_SIZE.to_be_bytes());
         payload[NAME_OFFSET] = b'x';
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -772,7 +780,7 @@ mod tests {
     fn filename_with_escape_sequence_rejected() {
         let payload = make_init_payload(b"\x1b[2Jevil");
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -787,7 +795,7 @@ mod tests {
     fn filename_with_newline_rejected() {
         let payload = make_init_payload(b"foo\nbar");
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -800,7 +808,7 @@ mod tests {
 
     #[test]
     fn init_payload_too_short_rejected() {
-        let err = ReceiveState::new(&[ProtocolVersion::V1 as u8; 10], None, &NullReporter)
+        let err = ReceiveState::new(&[ProtocolVersion::V1 as u8; 10], None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -813,7 +821,7 @@ mod tests {
         payload[0] = ProtocolVersion::V1 as u8;
         payload[NAME_OFFSET] = b'x';
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -828,7 +836,7 @@ mod tests {
             .copy_from_slice(&(MAX_CHUNK_SIZE + 1).to_be_bytes());
         payload[NAME_OFFSET] = b'x';
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -844,7 +852,7 @@ mod tests {
         payload[CHUNK_SIZE_OFFSET..HASH_OFFSET].copy_from_slice(&MAX_CHUNK_SIZE.to_be_bytes());
         payload[NAME_OFFSET] = b'x';
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -860,7 +868,7 @@ mod tests {
         payload[CHUNK_SIZE_OFFSET..HASH_OFFSET].copy_from_slice(&1u32.to_be_bytes());
         payload[NAME_OFFSET] = b'x';
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -872,7 +880,7 @@ mod tests {
         // ".." has no final path component, so the derived output name is empty.
         let payload = make_init_payload(b"..");
 
-        let err = ReceiveState::new(&payload, None, &NullReporter)
+        let err = ReceiveState::new(&payload, None, &NullReporter, None)
             .err()
             .unwrap();
 
@@ -894,7 +902,7 @@ mod tests {
         payload[NAME_OFFSET..NAME_OFFSET + 7].copy_from_slice(b"out.bin");
 
         let mut state =
-            ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter).unwrap();
+            ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter, None).unwrap();
         state.store(0, data).unwrap();
 
         let err = state.flush().unwrap_err();
@@ -920,7 +928,7 @@ mod tests {
         payload[NAME_OFFSET..NAME_OFFSET + 7].copy_from_slice(b"out.bin");
 
         let mut state =
-            ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter).unwrap();
+            ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter, None).unwrap();
 
         // Oversized would clobber chunk 1's slot; truncated would otherwise be
         // marked received and never re-requested.
@@ -1031,6 +1039,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_millis(150),
                 nack_holdoff: NACK_HOLDOFF,
+                nack_size: None,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1152,6 +1161,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_millis(150),
                 nack_holdoff: NACK_HOLDOFF,
+                nack_size: None,
             },
         };
         std::thread::spawn(move || {
@@ -1271,6 +1281,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_secs(5),
                 nack_holdoff: Duration::from_millis(50),
+                nack_size: None,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1373,6 +1384,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_secs(5),
                 nack_holdoff: Duration::from_millis(10),
+                nack_size: None,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1458,6 +1470,7 @@ mod tests {
 
     fn spawn_short_lived_receiver(
         dir: &Path,
+        nack_size: Option<u32>,
     ) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
         let dst_str = dir.join("d.bin").to_str().unwrap().to_string();
         let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1469,6 +1482,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_secs(1),
                 nack_holdoff: Duration::from_millis(10),
+                nack_size,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1526,7 +1540,7 @@ mod tests {
     #[test]
     fn done_nacks_stay_within_the_amplification_limit() {
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))
@@ -1558,7 +1572,7 @@ mod tests {
         const CHUNK_COUNT: u32 = 5;
 
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))
@@ -1593,9 +1607,55 @@ mod tests {
     }
 
     #[test]
+    fn configured_nack_size_overrides_the_chunk_size() {
+        const CHUNK_SIZE: u32 = 2;
+        const CHUNK_COUNT: u32 = 5;
+        const NACK_SIZE: u32 = 12;
+
+        let dir = tempdir().unwrap();
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), Some(NACK_SIZE));
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+
+        send_hashless_init(
+            &client,
+            recv_addr,
+            u64::from(CHUNK_SIZE * CHUNK_COUNT),
+            CHUNK_SIZE,
+        );
+        send_control(&client, recv_addr, PacketType::Done, CHUNK_COUNT).unwrap();
+
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let mut packet_sizes = Vec::new();
+
+        while let Ok((n, _)) = client.recv_from(&mut buf) {
+            assert!(decode_header(&buf[..n]).unwrap().packet_type == PacketType::Nack);
+            packet_sizes.push(n);
+        }
+
+        let full_packet = HEADER_SIZE + NACK_SIZE as usize;
+        let last_packet = HEADER_SIZE + 2 * SEQUENCE_BYTES;
+        assert_eq!(packet_sizes, vec![full_packet, last_packet]);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn receive_loop_rejects_an_out_of_range_nack_size() {
+        let dir = tempdir().unwrap();
+        let (_, handle) = spawn_short_lived_receiver(dir.path(), Some(MAX_CHUNK_SIZE + 1));
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn gap_nacks_stay_within_the_amplification_limit() {
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))
@@ -1626,7 +1686,7 @@ mod tests {
     #[test]
     fn gap_is_nacked_while_packets_keep_arriving() {
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))
