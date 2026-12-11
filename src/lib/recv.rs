@@ -538,6 +538,11 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
         limits,
     } = config;
 
+    if let Some(nack_size) = limits.nack_size {
+        validate_nack_size(nack_size)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
+
     reporter.report(TransferEvent::Listening {
         addr: sock.local_addr()?,
     });
@@ -611,7 +616,7 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
             PacketType::Init => {
                 if state.is_none() {
                     let payload = &buf[HEADER_SIZE..payload_end];
-                    match ReceiveState::new(payload, out, reporter, None) {
+                    match ReceiveState::new(payload, out, reporter, limits.nack_size) {
                         Err(e) => {
                             reporter.report(TransferEvent::BadInit { reason: &e });
                             continue;
@@ -1034,6 +1039,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_millis(150),
                 nack_holdoff: NACK_HOLDOFF,
+                nack_size: None,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1155,6 +1161,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_millis(150),
                 nack_holdoff: NACK_HOLDOFF,
+                nack_size: None,
             },
         };
         std::thread::spawn(move || {
@@ -1274,6 +1281,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_secs(5),
                 nack_holdoff: Duration::from_millis(50),
+                nack_size: None,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1376,6 +1384,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_secs(5),
                 nack_holdoff: Duration::from_millis(10),
+                nack_size: None,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1461,6 +1470,7 @@ mod tests {
 
     fn spawn_short_lived_receiver(
         dir: &Path,
+        nack_size: Option<u32>,
     ) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
         let dst_str = dir.join("d.bin").to_str().unwrap().to_string();
         let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1472,6 +1482,7 @@ mod tests {
             limits: RecvLimits {
                 idle_timeout: Duration::from_secs(1),
                 nack_holdoff: Duration::from_millis(10),
+                nack_size,
             },
         };
         let handle = std::thread::spawn(move || receive_loop(&recv_sock, Some(&dst_str), config));
@@ -1529,7 +1540,7 @@ mod tests {
     #[test]
     fn done_nacks_stay_within_the_amplification_limit() {
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))
@@ -1561,7 +1572,7 @@ mod tests {
         const CHUNK_COUNT: u32 = 5;
 
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))
@@ -1596,9 +1607,55 @@ mod tests {
     }
 
     #[test]
+    fn configured_nack_size_overrides_the_chunk_size() {
+        const CHUNK_SIZE: u32 = 2;
+        const CHUNK_COUNT: u32 = 5;
+        const NACK_SIZE: u32 = 12;
+
+        let dir = tempdir().unwrap();
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), Some(NACK_SIZE));
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+
+        send_hashless_init(
+            &client,
+            recv_addr,
+            u64::from(CHUNK_SIZE * CHUNK_COUNT),
+            CHUNK_SIZE,
+        );
+        send_control(&client, recv_addr, PacketType::Done, CHUNK_COUNT).unwrap();
+
+        let mut buf = [0u8; MAX_UDP_PAYLOAD];
+        let mut packet_sizes = Vec::new();
+
+        while let Ok((n, _)) = client.recv_from(&mut buf) {
+            assert!(decode_header(&buf[..n]).unwrap().packet_type == PacketType::Nack);
+            packet_sizes.push(n);
+        }
+
+        let full_packet = HEADER_SIZE + NACK_SIZE as usize;
+        let last_packet = HEADER_SIZE + 2 * SEQUENCE_BYTES;
+        assert_eq!(packet_sizes, vec![full_packet, last_packet]);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn receive_loop_rejects_an_out_of_range_nack_size() {
+        let dir = tempdir().unwrap();
+        let (_, handle) = spawn_short_lived_receiver(dir.path(), Some(MAX_CHUNK_SIZE + 1));
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn gap_nacks_stay_within_the_amplification_limit() {
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))
@@ -1629,7 +1686,7 @@ mod tests {
     #[test]
     fn gap_is_nacked_while_packets_keep_arriving() {
         let dir = tempdir().unwrap();
-        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path());
+        let (recv_addr, handle) = spawn_short_lived_receiver(dir.path(), None);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(300)))

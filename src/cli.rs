@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use udpcp::{
     DEFAULT_CHUNK_SIZE, DEFAULT_LINGER_SECONDS, ProtocolVersion, RecvConfig, RecvLimits,
     SendConfig, SendLimits, TransferReporter, run_receive, run_send, send_delay,
-    validate_chunk_size,
+    validate_chunk_size, validate_nack_size,
 };
 
 use crate::jsonl_reporter::JsonlReporter;
@@ -118,6 +118,17 @@ struct RecvArgs {
     /// Gap persistence before it is NACKed, to absorb reordering
     #[arg(long, value_name = "DURATION", default_value_t = RecvLimits::default().nack_holdoff.into())]
     nack_holdoff: humantime::Duration,
+
+    /// NACK list bytes per packet (4–65500) [default: the sender's chunk size]
+    #[arg(long, value_name = "BYTES", value_parser = parse_nack_size)]
+    nack_size: Option<u32>,
+}
+
+fn parse_nack_size(value: &str) -> Result<u32, String> {
+    let nack_size = value.parse().map_err(|e| format!("{e}"))?;
+    validate_nack_size(nack_size)?;
+
+    Ok(nack_size)
 }
 
 impl SendArgs {
@@ -147,6 +158,7 @@ impl RecvArgs {
             limits: RecvLimits {
                 idle_timeout: self.idle_timeout.into(),
                 nack_holdoff: self.nack_holdoff.into(),
+                nack_size: self.nack_size,
             },
         }
     }
@@ -250,6 +262,28 @@ mod tests {
             }
             Cmd::Send { .. } => panic!("expected recv subcommand"),
         }
+    }
+
+    #[test]
+    fn recv_nack_size_follows_the_sender_unless_set() {
+        let nack_size_of = |extra: &[&str]| {
+            let cli = Cli::try_parse_from([&["udpcp", "recv", "9999"], extra].concat()).unwrap();
+
+            match cli.cmd {
+                Cmd::Recv { args, .. } => args.into_config(&udpcp::NullReporter).limits.nack_size,
+                Cmd::Send { .. } => panic!("expected recv subcommand"),
+            }
+        };
+
+        assert_eq!(nack_size_of(&[]), None);
+        assert_eq!(nack_size_of(&["--nack-size", "980"]), Some(980));
+    }
+
+    #[test]
+    fn recv_rejects_out_of_range_nack_size() {
+        assert!(Cli::try_parse_from(["udpcp", "recv", "9999", "--nack-size", "3"]).is_err());
+        assert!(Cli::try_parse_from(["udpcp", "recv", "9999", "--nack-size", "65501"]).is_err());
+        assert!(Cli::try_parse_from(["udpcp", "recv", "9999", "--nack-size", "abc"]).is_err());
     }
 
     #[test]

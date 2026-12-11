@@ -10,7 +10,7 @@ mod send;
 
 pub use protocol::{
     DEFAULT_CHUNK_SIZE, DEFAULT_LINGER_SECONDS, ProtocolVersion, RecvConfig, RecvLimits,
-    SendConfig, SendLimits, validate_chunk_size,
+    SendConfig, SendLimits, validate_chunk_size, validate_nack_size,
 };
 pub use recv::{receive_loop, run_receive};
 pub use report::{NullReporter, TransferEvent, TransferReporter};
