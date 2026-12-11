@@ -163,6 +163,17 @@ udpcp recv <port> [outfile] [recv flags]
 Every flag belongs to the subcommand it affects and goes after it, e.g.
 `udpcp send --chunk 980 file host:9000` or `udpcp recv 9000 --serve`.
 
+Where `recv` saves the file depends on `outfile`:
+
+| `outfile` | Saved as |
+| --------- | -------- |
+| not given | the sender's file name, in the working directory |
+| an existing directory | the sender's file name, inside that directory |
+| anything else | exactly that path |
+
+An empty `outfile`, or one that ends in `/` without being an existing
+directory, is refused before the receiver starts listening.
+
 `send` flags:
 
 | Flag | Default | Description |
@@ -224,6 +235,7 @@ failure exits with an error.
 
 ```sh
 udpcp recv 9000 --serve          # loop indefinitely
+udpcp recv 9000 incoming/ --serve  # keep every file under its own name
 ```
 
 ## Security model
@@ -233,8 +245,8 @@ receiver's UDP port can deliver a file: the filename is sanitized (path
 components and control characters are rejected), but the content and its
 SHA-256 are supplied by the sender — the integrity check protects against
 transport corruption, not against a malicious peer. A sender can create or
-overwrite `<name>` and `<name>.tmp` in the receiver's working directory (or
-the explicit output path).
+overwrite `<name>` and `<name>.tmp` in the receiver's working directory or in
+the output directory, or the explicit output path and its `.tmp` sibling.
 
 Source addresses are not verified either, so a forged `INIT` can point the
 receiver's replies at a third party. To keep the receiver from being used as
