@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+use crate::chunk_set::ChunkSet;
 use crate::protocol::*;
 use crate::report::{TransferEvent, TransferReporter};
 
@@ -24,7 +25,7 @@ struct ReceiveState<'a> {
     file: File,
     tmp_path: PathBuf,
     final_path: PathBuf,
-    received: Vec<u64>,
+    received: ChunkSet,
     total: u32,
     size: u64,
     chunk_size: u32,
@@ -152,8 +153,7 @@ impl<'a> ReceiveState<'a> {
         file.set_len(size)
             .map_err(|e| format!("set_len {}: {}", tmp_path.display(), e))?;
 
-        let bitmap_words = total.div_ceil(BITMAP_BITS_PER_WORD) as usize;
-        let received = vec![0u64; bitmap_words];
+        let received = ChunkSet::new(total);
 
         reporter.report(TransferEvent::Receiving {
             path: final_path.as_path(),
@@ -182,19 +182,8 @@ impl<'a> ReceiveState<'a> {
         })
     }
 
-    fn is_received(&self, seq: u32) -> bool {
-        self.received[(seq / BITMAP_BITS_PER_WORD) as usize]
-            & (1u64 << (seq % BITMAP_BITS_PER_WORD))
-            != 0
-    }
-
-    fn mark_received(&mut self, seq: u32) {
-        self.received[(seq / BITMAP_BITS_PER_WORD) as usize] |=
-            1u64 << (seq % BITMAP_BITS_PER_WORD);
-    }
-
     fn store(&mut self, seq: u32, data: &[u8]) -> io::Result<()> {
-        if seq >= self.total || self.is_received(seq) {
+        if seq >= self.total || self.received.contains(seq) {
             return Ok(());
         }
 
@@ -206,7 +195,7 @@ impl<'a> ReceiveState<'a> {
 
         self.file.write_all_at(data, offset)?;
 
-        self.mark_received(seq);
+        self.received.insert(seq);
         self.count += 1;
         self.frontier = self.frontier.max(seq + 1);
         self.refresh_gap_clock();
@@ -255,7 +244,7 @@ impl<'a> ReceiveState<'a> {
 
     fn collect_missing(&self, upto: u32, limit: usize) -> Vec<u32> {
         (0..upto.min(self.total))
-            .filter(|&seq| !self.is_received(seq))
+            .filter(|&seq| !self.received.contains(seq))
             .take(limit)
             .collect()
     }

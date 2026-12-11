@@ -24,6 +24,12 @@ impl ChunkSet {
         newly_added
     }
 
+    pub(crate) fn contains(&self, seq: u32) -> bool {
+        let (word, bit) = Self::locate(seq);
+
+        self.words[word] & bit != 0
+    }
+
     pub(crate) fn remove(&mut self, seq: u32) {
         let (word, bit) = Self::locate(seq);
         self.words[word] &= !bit;
@@ -48,6 +54,16 @@ mod tests {
         assert!(set.insert(129));
         assert!(!set.insert(129));
         assert!(set.insert(64));
+    }
+
+    #[test]
+    fn contains_only_inserted_chunks() {
+        let mut set = ChunkSet::new(130);
+        set.insert(64);
+
+        assert!(set.contains(64));
+        assert!(!set.contains(63));
+        assert!(!set.contains(65));
     }
 
     #[test]
