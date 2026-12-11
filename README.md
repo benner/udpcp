@@ -248,6 +248,24 @@ as WireGuard.
 > **Planned**: pre-shared-key INIT authentication (HMAC-SHA256 over the INIT
 > payload) so a receiver only accepts transfers from peers holding the key.
 
+## File size limit
+
+A transfer holds at most 268,435,456 chunks (2^28), so the largest file
+depends on the chunk size:
+
+| `--chunk` | Largest file |
+| --------- | ------------ |
+| 980 | 245 GiB |
+| 1400 (default) | 350 GiB |
+| 65500 | 16 TiB |
+
+A larger file is refused before anything is sent; raise `--chunk` if the path
+allows it. Both sides keep one bit per chunk in memory, 32 MiB at the limit.
+
+Receivers up to version 0.107.0 accept only 16,777,216 chunks (21.9 GiB at
+the default chunk size) and ignore a larger transfer, which the sender
+reports as a handshake timeout.
+
 ## MTU tuning
 
 Link MTU varies by path. Standard Ethernet is 1500 B; some paths are as low

@@ -26,7 +26,7 @@ pub(crate) const CHUNK_SIZE_OFFSET: usize = SIZE_OFFSET + size_of::<u64>();
 pub(crate) const HASH_OFFSET: usize = CHUNK_SIZE_OFFSET + size_of::<u32>();
 pub(crate) const NAME_OFFSET: usize = HASH_OFFSET + SHA256_DIGEST_SIZE;
 
-pub(crate) const MAX_TOTAL_CHUNKS: u64 = 1 << 24; // 16 M chunks ≈ 1 TB at max chunk size
+pub(crate) const MAX_TOTAL_CHUNKS: u64 = 1 << 28;
 pub(crate) const BITMAP_BITS_PER_WORD: u32 = u64::BITS;
 pub(crate) const HASH_READ_BUFFER: usize = 65536;
 pub(crate) const BYTES_PER_KIB: u64 = 1024;
