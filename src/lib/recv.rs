@@ -49,6 +49,29 @@ struct InitHeader {
     final_path: PathBuf,
 }
 
+fn sender_file_name(name_bytes: &[u8]) -> Result<&str, String> {
+    let end = name_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(name_bytes.len());
+    let raw =
+        std::str::from_utf8(&name_bytes[..end]).map_err(|e| format!("invalid filename: {}", e))?;
+    let candidate_file_name = Path::new(raw)
+        .file_name()
+        .and_then(|component| component.to_str())
+        .unwrap_or("");
+    if candidate_file_name.is_empty() || candidate_file_name == "." || candidate_file_name == ".." {
+        return Err("invalid filename in init packet".to_string());
+    }
+    // Reject control characters: ESC, newline, etc. would be forwarded
+    // to the user's terminal by the "receiving {name}" println.
+    if candidate_file_name.chars().any(|c| c.is_control()) {
+        return Err("filename contains control characters".to_string());
+    }
+
+    Ok(candidate_file_name)
+}
+
 fn parse_init(payload: &[u8], out: Option<&str>) -> Result<InitHeader, String> {
     if payload.len() < NAME_OFFSET {
         return Err(format!("init payload too short: {} bytes", payload.len()));
@@ -86,32 +109,9 @@ fn parse_init(payload: &[u8], out: Option<&str>) -> Result<InitHeader, String> {
     }
     let total = total_u64 as u32;
 
-    let name_bytes = &payload[NAME_OFFSET..];
-    let end = name_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(name_bytes.len());
-    let final_path: PathBuf = if let Some(out) = out {
-        PathBuf::from(out)
-    } else {
-        let raw = std::str::from_utf8(&name_bytes[..end])
-            .map_err(|e| format!("invalid filename: {}", e))?;
-        let candidate_file_name = Path::new(raw)
-            .file_name()
-            .and_then(|component| component.to_str())
-            .unwrap_or("");
-        if candidate_file_name.is_empty()
-            || candidate_file_name == "."
-            || candidate_file_name == ".."
-        {
-            return Err("invalid filename in init packet".to_string());
-        }
-        // Reject control characters: ESC, newline, etc. would be forwarded
-        // to the user's terminal by the "receiving {name}" println.
-        if candidate_file_name.chars().any(|c| c.is_control()) {
-            return Err("filename contains control characters".to_string());
-        }
-        PathBuf::from(candidate_file_name)
+    let final_path: PathBuf = match out {
+        Some(out) => PathBuf::from(out),
+        None => PathBuf::from(sender_file_name(&payload[NAME_OFFSET..])?),
     };
 
     Ok(InitHeader {
