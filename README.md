@@ -383,19 +383,22 @@ test run finishes, so it works for forks without granting them write access.
 ### Container integration tests
 
 Sender and receiver run in separate Alpine containers on an isolated bridge
-network. `tc netem` is applied inside the receiver container (`NET_ADMIN`
-capability) to simulate adverse network conditions. Auto-detects `podman`
-(preferred) or `docker`; override with `CONTAINER_RUNTIME=docker`.
+network. `tc netem` is applied inside both containers (`NET_ADMIN`
+capability), so the delay and loss below hit every packet in both directions:
+DATA on the way to the receiver, ACK/NACK/FIN on the way back. Each scenario
+sends a 500-chunk (700 kB) file. Auto-detects `podman` (preferred) or
+`docker`; override with `CONTAINER_RUNTIME=docker`.
 
 ```sh
 ./scripts/netem-tests.sh
 ```
 
-| Scenario | Delay | Loss |
-| -------- | ----: | ---: |
-| `basic` | — | — |
-| `delay_20ms` | 20 ms | — |
-| `delay_100ms` | 100 ms | — |
-| `loss_5pct` | — | 5% |
-| `loss_15pct` | — | 15% |
-| `delay_20ms_loss10` | 20 ms | 10% |
+| Scenario | Delay | Loss | Sender flags |
+| -------- | ----: | ---: | ------------ |
+| `basic` | — | — | |
+| `delay_20ms` | 20 ms | — | |
+| `delay_100ms` | 100 ms | — | |
+| `loss_5pct` | — | 5% | |
+| `loss_15pct` | — | 15% | |
+| `delay_20ms_loss10` | 20 ms | 10% | |
+| `loss_5pct_verify` | — | 5% | `--verify` |
