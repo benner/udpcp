@@ -49,6 +49,40 @@ struct InitHeader {
     final_path: PathBuf,
 }
 
+fn validate_output_path(out: &str) -> Result<(), String> {
+    if out.is_empty() {
+        return Err("output path is empty".to_string());
+    }
+    if out.ends_with('/') && !Path::new(out).is_dir() {
+        return Err(format!("output directory {} does not exist", out));
+    }
+
+    Ok(())
+}
+
+fn sender_file_name(name_bytes: &[u8]) -> Result<&str, String> {
+    let end = name_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(name_bytes.len());
+    let raw =
+        std::str::from_utf8(&name_bytes[..end]).map_err(|e| format!("invalid filename: {}", e))?;
+    let candidate_file_name = Path::new(raw)
+        .file_name()
+        .and_then(|component| component.to_str())
+        .unwrap_or("");
+    if candidate_file_name.is_empty() || candidate_file_name == "." || candidate_file_name == ".." {
+        return Err("invalid filename in init packet".to_string());
+    }
+    // Reject control characters: ESC, newline, etc. would be forwarded
+    // to the user's terminal by the "receiving {name}" println.
+    if candidate_file_name.chars().any(|c| c.is_control()) {
+        return Err("filename contains control characters".to_string());
+    }
+
+    Ok(candidate_file_name)
+}
+
 fn parse_init(payload: &[u8], out: Option<&str>) -> Result<InitHeader, String> {
     if payload.len() < NAME_OFFSET {
         return Err(format!("init payload too short: {} bytes", payload.len()));
@@ -86,32 +120,12 @@ fn parse_init(payload: &[u8], out: Option<&str>) -> Result<InitHeader, String> {
     }
     let total = total_u64 as u32;
 
-    let name_bytes = &payload[NAME_OFFSET..];
-    let end = name_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(name_bytes.len());
-    let final_path: PathBuf = if let Some(out) = out {
-        PathBuf::from(out)
-    } else {
-        let raw = std::str::from_utf8(&name_bytes[..end])
-            .map_err(|e| format!("invalid filename: {}", e))?;
-        let candidate_file_name = Path::new(raw)
-            .file_name()
-            .and_then(|component| component.to_str())
-            .unwrap_or("");
-        if candidate_file_name.is_empty()
-            || candidate_file_name == "."
-            || candidate_file_name == ".."
-        {
-            return Err("invalid filename in init packet".to_string());
+    let final_path: PathBuf = match out {
+        Some(out) if Path::new(out).is_dir() => {
+            Path::new(out).join(sender_file_name(&payload[NAME_OFFSET..])?)
         }
-        // Reject control characters: ESC, newline, etc. would be forwarded
-        // to the user's terminal by the "receiving {name}" println.
-        if candidate_file_name.chars().any(|c| c.is_control()) {
-            return Err("filename contains control characters".to_string());
-        }
-        PathBuf::from(candidate_file_name)
+        Some(out) => PathBuf::from(out),
+        None => PathBuf::from(sender_file_name(&payload[NAME_OFFSET..])?),
     };
 
     Ok(InitHeader {
@@ -531,6 +545,9 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
         validate_nack_size(nack_size)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
+    if let Some(out) = out {
+        validate_output_path(out).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
 
     reporter.report(TransferEvent::Listening {
         addr: sock.local_addr()?,
@@ -875,6 +892,63 @@ mod tests {
         let init = parse_init(&payload, None).unwrap();
 
         assert_eq!(u64::from(init.total), MAX_TOTAL_CHUNKS);
+    }
+
+    #[test]
+    fn directory_outfile_keeps_the_sender_file_name() {
+        let dir = tempdir().unwrap();
+        let payload = make_init_payload(b"../../report.bin");
+
+        let init = parse_init(&payload, Some(dir.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(init.final_path, dir.path().join("report.bin"));
+    }
+
+    #[test]
+    fn directory_outfile_still_rejects_an_unusable_sender_name() {
+        let dir = tempdir().unwrap();
+        let payload = make_init_payload(b"..");
+
+        let err = parse_init(&payload, Some(dir.path().to_str().unwrap()))
+            .err()
+            .unwrap();
+
+        assert!(err.contains("invalid filename"), "got: {}", err);
+    }
+
+    #[test]
+    fn file_outfile_ignores_the_sender_file_name() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("chosen.bin");
+        let payload = make_init_payload(b"report.bin");
+
+        let init = parse_init(&payload, Some(out.to_str().unwrap())).unwrap();
+
+        assert_eq!(init.final_path, out);
+    }
+
+    #[test]
+    fn receive_loop_rejects_an_unusable_outfile_before_listening() {
+        let dir = tempdir().unwrap();
+        let missing_directory = format!("{}/missing/", dir.path().display());
+
+        for outfile in ["", missing_directory.as_str()] {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let config = RecvConfig {
+                serve: false,
+                linger_timeout: Duration::from_millis(200),
+                reporter: &NullReporter,
+                limits: RecvLimits::default(),
+            };
+
+            let err = receive_loop(&sock, Some(outfile), config).unwrap_err();
+
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "outfile {outfile:?}"
+            );
+        }
     }
 
     #[test]
