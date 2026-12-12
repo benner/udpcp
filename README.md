@@ -174,6 +174,9 @@ Where `recv` saves the file depends on `outfile`:
 An empty `outfile`, or one that ends in `/` without being an existing
 directory, is refused before the receiver starts listening.
 
+`recv` listens on all addresses, IPv4 and IPv6, whatever
+`net.ipv6.bindv6only` says. On a host without IPv6 it listens on IPv4 only.
+
 `send` flags:
 
 | Flag | Default | Description |

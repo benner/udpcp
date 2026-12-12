@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use socket2::{Domain, Socket, Type};
 
 use crate::chunk_set::ChunkSet;
 use crate::protocol::*;
@@ -705,10 +706,27 @@ pub fn receive_loop(sock: &UdpSocket, out: Option<&str>, config: RecvConfig<'_>)
     }
 }
 
+fn bind_listening_socket(port: u16) -> io::Result<UdpSocket> {
+    match bind_dual_stack(port) {
+        Err(error) if ipv6_is_unavailable(&error) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)),
+        result => result,
+    }
+}
+
+fn bind_dual_stack(port: u16) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+    socket.set_only_v6(false)?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+
+    Ok(socket.into())
+}
+
+fn ipv6_is_unavailable(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+
 pub fn run_receive(port: u16, out: Option<&str>, config: RecvConfig<'_>) -> io::Result<()> {
-    // Bind IPv6 wildcard to accept both IPv4 and IPv6 senders. Linux's default
-    // bindv6only=0 makes the socket dual-stack.
-    let sock = UdpSocket::bind(format!("[::]:{}", port))?;
+    let sock = bind_listening_socket(port)?;
     install_shutdown_handler(&sock)?;
 
     let result = receive_loop(&sock, out, config);
@@ -1828,5 +1846,31 @@ mod tests {
             (1..=3).contains(&acks),
             "expected up to one ACK per 50 ms of a 180 ms job, got {acks}"
         );
+    }
+
+    #[test]
+    fn listening_socket_accepts_ipv4_senders() {
+        let sock = bind_listening_socket(0).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        assert!(!socket2::SockRef::from(&sock).only_v6().unwrap());
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(b"ping", ("127.0.0.1", port)).unwrap();
+
+        let mut buf = [0u8; 8];
+        let (n, _) = sock.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping");
+    }
+
+    #[test]
+    fn only_a_missing_ipv6_stack_falls_back_to_ipv4() {
+        let unavailable = io::Error::from_raw_os_error(libc::EAFNOSUPPORT);
+        assert!(ipv6_is_unavailable(&unavailable));
+
+        for errno in [libc::EADDRINUSE, libc::EACCES] {
+            assert!(!ipv6_is_unavailable(&io::Error::from_raw_os_error(errno)));
+        }
     }
 }
