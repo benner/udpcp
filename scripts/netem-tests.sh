@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 # Container integration tests for udpcp — sender and receiver in separate containers.
-# Applies tc netem inside the receiver container (NET_ADMIN) for adverse conditions.
+# Applies tc netem inside both containers (NET_ADMIN), so packets in both
+# directions see the adverse conditions.
 # Does not require root; requires podman or docker and a working container runtime.
 # Requires: rustup target add x86_64-unknown-linux-musl
 set -euo pipefail
@@ -63,8 +64,19 @@ cleanup_container() {
     "$CONTAINER_RUNTIME" rm -f "$name" >/dev/null 2>&1 || true
 }
 
+with_netem() {
+    local netem="$1"
+    shift
+    if [[ -n "$netem" ]]; then
+        CONTAINER_COMMAND=(sh -c "apk add -q --no-cache iproute2 >/dev/null 2>&1 && $netem && exec $*")
+    else
+        CONTAINER_COMMAND=("$@")
+    fi
+}
+
 run_test() {
     local name="$1" bin="$2" size="$3" delay_ms="$4" loss_pct="$5"
+    local send_flags=("${@:6}")
     local net recv_name tmpdir src_file out_dir recv_ip
 
     tmpdir="$(mktemp -d)"
@@ -87,16 +99,14 @@ run_test() {
     "$CONTAINER_RUNTIME" network create "$net" >/dev/null
     trap 'cleanup_network "$net"; rm -rf "$tmpdir"' RETURN
 
-    local recv_cmd
+    local netem=""
     if [[ "$delay_ms" -gt 0 || "$loss_pct" != "0" ]]; then
-        local netem="tc qdisc add dev eth0 root netem"
+        netem="tc qdisc add dev eth0 root netem"
         [[ "$delay_ms" -gt 0 ]] && netem+=" delay ${delay_ms}ms"
         [[ "$loss_pct" != "0" ]] && netem+=" loss ${loss_pct}%"
-        recv_cmd="apk add -q --no-cache iproute2 >/dev/null 2>&1 && $netem && exec /udpcp recv 9999 /out/dst.bin"
-        set -- sh -c "$recv_cmd"
-    else
-        set -- /udpcp recv 9999 /out/dst.bin
     fi
+
+    with_netem "$netem" /udpcp recv 9999 /out/dst.bin
 
     "$CONTAINER_RUNTIME" run --rm \
         --name "$recv_name" \
@@ -104,7 +114,7 @@ run_test() {
         --cap-add NET_ADMIN \
         -v "${bin}:/udpcp:ro" \
         -v "${out_dir}:/out" \
-        "$IMAGE" "$@" >"$tmpdir/recv.log" 2>&1 &
+        "$IMAGE" "${CONTAINER_COMMAND[@]}" >"$tmpdir/recv.log" 2>&1 &
     local recv_pid=$!
     trap 'cleanup_container "$recv_name"; wait "$recv_pid" 2>/dev/null || true; cleanup_network "$net"; rm -rf "$tmpdir"' RETURN
 
@@ -123,12 +133,14 @@ run_test() {
         return
     fi
 
+    with_netem "$netem" /udpcp send /src.bin "${recv_ip}:9999" "${send_flags[@]}"
+
     if ! "$CONTAINER_RUNTIME" run --rm \
         --net "$net" \
+        --cap-add NET_ADMIN \
         -v "${bin}:/udpcp:ro" \
         -v "${src_file}:/src.bin:ro" \
-        "$IMAGE" \
-        /udpcp send /src.bin "${recv_ip}:9999" \
+        "$IMAGE" "${CONTAINER_COMMAND[@]}" \
         >"$tmpdir/send.log" 2>&1; then
         echo "FAIL (sender error)"
         echo "--- sender log ---"
@@ -171,13 +183,14 @@ echo ""
 echo "Running container tests (runtime: $CONTAINER_RUNTIME):"
 echo ""
 
-# NAME                       BIN       BYTES               DELAY_MS  LOSS_PCT
-run_test basic "$TMPBIN" $((20 * CHUNK)) 0 0
-run_test delay_20ms "$TMPBIN" $((20 * CHUNK)) 20 0
-run_test delay_100ms "$TMPBIN" $((10 * CHUNK)) 100 0
-run_test loss_5pct "$TMPBIN" $((20 * CHUNK)) 0 5
-run_test loss_15pct "$TMPBIN" $((20 * CHUNK)) 0 15
-run_test delay_20ms_loss10 "$TMPBIN" $((20 * CHUNK)) 20 10
+# NAME                       BIN       BYTES               DELAY_MS  LOSS_PCT  SEND_FLAGS
+run_test basic "$TMPBIN" $((500 * CHUNK)) 0 0
+run_test delay_20ms "$TMPBIN" $((500 * CHUNK)) 20 0
+run_test delay_100ms "$TMPBIN" $((500 * CHUNK)) 100 0
+run_test loss_5pct "$TMPBIN" $((500 * CHUNK)) 0 5
+run_test loss_15pct "$TMPBIN" $((500 * CHUNK)) 0 15
+run_test delay_20ms_loss10 "$TMPBIN" $((500 * CHUNK)) 20 10
+run_test loss_5pct_verify "$TMPBIN" $((500 * CHUNK)) 0 5 --verify
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
