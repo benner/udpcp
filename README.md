@@ -18,6 +18,11 @@ packages for x86\_64 and aarch64 Linux.
 ## Architecture
 
 ```mermaid
+---
+config:
+  themeVariables:
+    lineColor: "#768390"
+---
 graph TB
     subgraph Sender
         F[File] --> H[SHA-256]
@@ -36,6 +41,15 @@ graph TB
 ### Packet flow
 
 ```mermaid
+---
+config:
+  themeVariables:
+    actorLineColor: "#768390"
+    signalColor: "#768390"
+    signalTextColor: "#768390"
+    loopTextColor: "#768390"
+    labelBoxBorderColor: "#768390"
+---
 sequenceDiagram
     participant S as Sender
     participant R as Receiver
@@ -65,6 +79,11 @@ sequenceDiagram
 ### Sender states
 
 ```mermaid
+---
+config:
+  themeVariables:
+    lineColor: "#768390"
+---
 stateDiagram-v2
     [*] --> Handshake
     Handshake --> Blasting : ACK received
@@ -81,6 +100,11 @@ stateDiagram-v2
 ### Receiver states
 
 ```mermaid
+---
+config:
+  themeVariables:
+    lineColor: "#768390"
+---
 stateDiagram-v2
     [*] --> Waiting
     Waiting --> Receiving : valid INIT
