@@ -186,7 +186,7 @@ directory, is refused before the receiver starts listening.
 | Flag | Default | Description |
 | ---- | ------- | ----------- |
 | `--bw` | 512 KiB/s | Throttle; 0 = unlimited |
-| `--chunk` | 1400 B | UDP payload per chunk (1–65500) |
+| `--chunk` | 1400 B | File bytes per `DATA` packet (1–65500); see [MTU tuning](#mtu-tuning) |
 | `--progress` | off | Print live progress during transfer |
 | `--jsonl` | off | Emit one JSON object per line instead of human output |
 | `--verify` | off | Prepend SHA-256 to each chunk so the receiver can detect corruption (protocol v2) |
@@ -289,19 +289,38 @@ reports as a handshake timeout.
 
 ## MTU tuning
 
-Link MTU varies by path. Standard Ethernet is 1500 B; some paths are as low
-as **1024 B**.
+Link MTU varies by path. Standard Ethernet is 1500 B, a WireGuard tunnel
+defaults to 1420 B, and some paths are as low as **1024 B**.
 
-Safe maximum chunk size at link MTU 1024:
+A `DATA` packet has to fit in one link MTU. The largest chunk that fits is:
 
 ```text
-1024 − 20 (IP) − 8 (UDP) − 7 (udpcp header) = 989 B
+chunk = MTU − IP header − 8 (UDP) − 7 (udpcp header) − 32 (SHA-256, only with --verify)
 ```
 
-Use `--chunk 980` as a conservative default on such paths:
+The IP header is 20 B for IPv4 and 40 B for IPv6. For example, IPv4 at link
+MTU 1024 gives `1024 − 20 − 8 − 7 = 989 B`, and `989 − 32 = 957 B` with
+`--verify`.
+
+Largest `--chunk` per link MTU:
+
+| Link MTU | IPv4 | IPv4 with `--verify` | IPv6 | IPv6 with `--verify` |
+| -------- | ---- | -------------------- | ---- | -------------------- |
+| 1500 | 1465 | 1433 | 1445 | 1413 |
+| 1420 | 1385 | 1353 | 1365 | 1333 |
+| 1280 | 1245 | 1213 | 1225 | 1193 |
+| 1024 | 989 | 957 | — | — |
+
+IPv6 needs a link MTU of at least 1280 B, so the last row has no IPv6 values.
+
+The default `--chunk 1400` fits standard Ethernet in every column, but it is
+too large for a WireGuard tunnel at its default MTU. Pick a value with some
+margin below the table:
 
 ```sh
-udpcp send --chunk 980 archive.tar.gz 203.0.113.10:9000
+udpcp send --chunk 1300 archive.tar.gz 203.0.113.10:9000          # MTU 1420
+udpcp send --chunk 980 archive.tar.gz 203.0.113.10:9000           # MTU 1024
+udpcp send --chunk 950 --verify archive.tar.gz 203.0.113.10:9000  # MTU 1024
 ```
 
 Oversized chunks fragment silently — fragmented UDP datagrams are frequently
