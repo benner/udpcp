@@ -13,17 +13,31 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
+const TEMPORARY_NAME_HASH_BYTES: usize = 8;
+
+fn sha256_hex_prefix(content: &[u8]) -> String {
+    Sha256::digest(content)[..TEMPORARY_NAME_HASH_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[test]
 fn sigterm_cleans_up_tmp_file() {
     let bin = env!("CARGO_BIN_EXE_udpcp");
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
     let dst = dir.path().join("dst.bin");
-    let tmp = dir.path().join("dst.bin.tmp");
 
     // 8 MiB at --bw 16 KiB/s runs for minutes, long enough that the receiver is
     // reliably mid-transfer when we signal it.
-    std::fs::write(&src, vec![0xab; 8 * 1024 * 1024]).unwrap();
+    let content = vec![0xab; 8 * 1024 * 1024];
+    std::fs::write(&src, &content).unwrap();
+    let tmp = dir
+        .path()
+        .join(format!(".udpcp-{}.tmp", sha256_hex_prefix(&content)));
 
     // Receiver on port 0: the kernel picks one and we read it back from the
     // "listening on" line, keeping the test parallel-safe.

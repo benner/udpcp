@@ -3,10 +3,10 @@
 
 //! Receiver: assemble chunks to disk, NACK gaps, verify SHA-256, FIN.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -139,18 +139,25 @@ fn parse_init(payload: &[u8], out: Option<&str>) -> Result<InitHeader, String> {
     })
 }
 
-fn sibling_temporary_path(final_path: &Path) -> PathBuf {
-    let mut name = final_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(".tmp");
+const TEMPORARY_NAME_HASH_BYTES: usize = 8;
 
-    final_path.with_file_name(name)
+fn sibling_temporary_path(final_path: &Path, hash: &[u8; SHA256_DIGEST_SIZE]) -> PathBuf {
+    let hash_prefix: String = hash[..TEMPORARY_NAME_HASH_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    final_path.with_file_name(format!(".udpcp-{hash_prefix}.tmp"))
 }
 
 fn create_temporary_file(path: &Path, size: u64) -> Result<File, String> {
-    let file = File::create(path).map_err(|e| format!("create {}: {}", path.display(), e))?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("create {}: {}", path.display(), e))?;
     file.set_len(size)
         .map_err(|e| format!("set_len {}: {}", path.display(), e))?;
 
@@ -173,7 +180,7 @@ impl<'a> ReceiveState<'a> {
             final_path,
         } = parse_init(payload, out)?;
 
-        let tmp_path = sibling_temporary_path(&final_path);
+        let tmp_path = sibling_temporary_path(&final_path, &hash);
         let file = create_temporary_file(&tmp_path, size)?;
 
         let received = ChunkSet::new(total);
@@ -993,7 +1000,7 @@ mod tests {
     fn finalize_rejects_hash_mismatch_and_removes_tmp() {
         let dir = tempdir().unwrap();
         let out = dir.path().join("out.bin");
-        let tmp = dir.path().join("out.bin.tmp");
+        let tmp = sibling_temporary_path(&out, &[0u8; SHA256_DIGEST_SIZE]);
         let data = b"hello world";
 
         // INIT hash field is left zeroed, which no real content hashes to.
@@ -1011,6 +1018,102 @@ mod tests {
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!tmp.exists(), "tmp must be removed when integrity fails");
+    }
+
+    fn make_transfer_payload(content: &[u8]) -> (Vec<u8>, [u8; SHA256_DIGEST_SIZE]) {
+        let hash: [u8; SHA256_DIGEST_SIZE] = Sha256::digest(content).into();
+
+        let mut payload = make_init_payload(b"out.bin");
+        payload[SIZE_OFFSET..CHUNK_SIZE_OFFSET]
+            .copy_from_slice(&(content.len() as u64).to_be_bytes());
+        payload[HASH_OFFSET..HASH_OFFSET + SHA256_DIGEST_SIZE].copy_from_slice(&hash);
+
+        (payload, hash)
+    }
+
+    #[test]
+    fn temporary_name_comes_from_the_file_hash_not_the_file_name() {
+        let mut hash = [0u8; SHA256_DIGEST_SIZE];
+        hash[..TEMPORARY_NAME_HASH_BYTES]
+            .copy_from_slice(&[0x3f, 0xa9, 0x1c, 0x07, 0xb2, 0xe4, 0xd6, 0xa8]);
+
+        let tmp = sibling_temporary_path(Path::new("incoming/notes"), &hash);
+
+        assert_eq!(tmp, Path::new("incoming/.udpcp-3fa91c07b2e4d6a8.tmp"));
+    }
+
+    #[test]
+    fn completed_transfer_leaves_a_tmp_named_sibling_alone() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        let bystander = dir.path().join("out.bin.tmp");
+        std::fs::write(&bystander, b"not ours").unwrap();
+        let content = b"hello world";
+        let (payload, _) = make_transfer_payload(content);
+
+        let mut state =
+            ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter, None).unwrap();
+        state.store(0, content).unwrap();
+        state.flush().unwrap();
+        drop(state);
+
+        assert_eq!(std::fs::read(&out).unwrap(), content);
+        assert_eq!(std::fs::read(&bystander).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn abandoned_transfer_leaves_a_tmp_named_sibling_alone() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        let bystander = dir.path().join("out.bin.tmp");
+        std::fs::write(&bystander, b"not ours").unwrap();
+        let (payload, hash) = make_transfer_payload(b"hello world");
+
+        let state =
+            ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter, None).unwrap();
+        drop(state);
+
+        assert_eq!(std::fs::read(&bystander).unwrap(), b"not ours");
+        assert!(!sibling_temporary_path(&out, &hash).exists());
+    }
+
+    #[test]
+    fn symlink_at_the_temporary_path_is_refused_not_followed() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"precious").unwrap();
+        let (payload, hash) = make_transfer_payload(b"hello world");
+        let tmp = sibling_temporary_path(&out, &hash);
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+
+        let err = ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter, None)
+            .err()
+            .unwrap();
+
+        assert!(err.starts_with("create "), "got: {}", err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+        assert!(tmp.is_symlink(), "a refused symlink must stay in place");
+    }
+
+    #[test]
+    fn leftover_temporary_file_is_reused() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        let content = b"hello world";
+        let (payload, hash) = make_transfer_payload(content);
+        std::fs::write(
+            sibling_temporary_path(&out, &hash),
+            b"stale and longer than the new content",
+        )
+        .unwrap();
+
+        let mut state =
+            ReceiveState::new(&payload, Some(out.to_str().unwrap()), &NullReporter, None).unwrap();
+        state.store(0, content).unwrap();
+        state.flush().unwrap();
+
+        assert_eq!(std::fs::read(&out).unwrap(), content);
     }
 
     #[test]
@@ -1244,7 +1347,7 @@ mod tests {
 
         assert_eq!(std::fs::read(&dst).unwrap(), want);
         assert!(
-            !dir.path().join("d.bin.tmp").exists(),
+            !sibling_temporary_path(&dst, &[0u8; SHA256_DIGEST_SIZE]).exists(),
             "abandoned transfer must not leave a .tmp behind"
         );
     }

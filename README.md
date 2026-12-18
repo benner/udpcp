@@ -136,8 +136,12 @@ Packet types:
 | 45+ | `name` | var | Original filename, NUL-terminated UTF-8 |
 
 The receiver learns the chunk size from `INIT` and adapts; the `--chunk` flag
-is sender-only. The output file is written atomically via a `.tmp` file that is
-renamed to the final name only after SHA-256 verification succeeds.
+is sender-only. The output file is written atomically via a hidden temporary
+file in the same directory, `.udpcp-<hash>.tmp`, where `<hash>` is the first 16
+hex digits of the file's SHA-256. It is renamed to the final name only after
+SHA-256 verification succeeds. A receiver that is killed outright (`SIGKILL`,
+power loss) can leave this file behind; receiving the same file again reuses
+it.
 
 ## Quick start
 
@@ -248,8 +252,10 @@ receiver's UDP port can deliver a file: the filename is sanitized (path
 components and control characters are rejected), but the content and its
 SHA-256 are supplied by the sender — the integrity check protects against
 transport corruption, not against a malicious peer. A sender can create or
-overwrite `<name>` and `<name>.tmp` in the receiver's working directory or in
-the output directory, or the explicit output path and its `.tmp` sibling.
+overwrite `<name>` in the receiver's working directory or in the output
+directory, or the explicit output path. Next to it the receiver only ever
+writes its own `.udpcp-<hash>.tmp` file, and it refuses to start a transfer if
+that name is a symlink.
 
 Source addresses are not verified either, so a forged `INIT` can point the
 receiver's replies at a third party. To keep the receiver from being used as
