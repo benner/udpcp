@@ -29,7 +29,6 @@ pub(crate) const NAME_OFFSET: usize = HASH_OFFSET + SHA256_DIGEST_SIZE;
 pub(crate) const MAX_TOTAL_CHUNKS: u64 = 1 << 28;
 pub(crate) const BITMAP_BITS_PER_WORD: u32 = u64::BITS;
 pub(crate) const HASH_READ_BUFFER: usize = 65536;
-pub(crate) const BYTES_PER_KIB: u64 = 1024;
 
 pub(crate) const RETRANSMIT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const LINGER_RETRANSMIT_CYCLES: u64 = 5;

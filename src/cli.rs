@@ -8,12 +8,14 @@ use clap::{Args, Parser, Subcommand};
 
 use udpcp::{
     DEFAULT_CHUNK_SIZE, DEFAULT_LINGER_SECONDS, ProtocolVersion, RecvConfig, RecvLimits,
-    SendConfig, SendLimits, TransferReporter, run_receive, run_send, send_delay,
+    SendConfig, SendLimits, TransferReporter, packet_delay, run_receive, run_send,
     validate_chunk_size, validate_nack_size,
 };
 
 use crate::jsonl_reporter::JsonlReporter;
 use crate::text_reporter::TextReporter;
+
+const BYTES_PER_KIB: u64 = 1024;
 
 fn make_reporter(jsonl: bool, progress: bool) -> Box<dyn TransferReporter> {
     if jsonl {
@@ -135,7 +137,7 @@ impl SendArgs {
     fn into_config(self, reporter: &dyn TransferReporter) -> SendConfig<'_> {
         SendConfig {
             chunk_size: self.chunk,
-            delay: send_delay(self.bw, self.chunk),
+            delay: packet_delay(self.bw.saturating_mul(BYTES_PER_KIB), self.chunk),
             version: ProtocolVersion::for_verify(self.verify),
             reporter,
             limits: SendLimits {
@@ -169,7 +171,7 @@ impl Cli {
     pub fn run(self) -> io::Result<()> {
         match self.cmd {
             Cmd::Send { file, target, args } => {
-                // Guard the chunk size before `into_config` runs `send_delay`,
+                // Guard the chunk size before `into_config` runs `packet_delay`,
                 // which divides by it.
                 validate_chunk_size(args.chunk, ProtocolVersion::for_verify(args.verify))
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

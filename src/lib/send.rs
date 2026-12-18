@@ -328,16 +328,16 @@ fn collect_feedback(
     }
 }
 
-/// Convert a `--bw` limit in KiB/s into the per-packet send delay.
-/// `bw == 0` means unlimited. The packet rate is clamped to `[1, u32::MAX]`
-/// so the `Duration` division can never see a zero divisor.
-pub fn send_delay(bw: u64, chunk_size: u32) -> Option<Duration> {
-    if bw == 0 {
+/// Convert a bandwidth limit in bytes per second into the per-packet send
+/// delay. `bytes_per_second == 0` means unlimited. The packet rate is clamped
+/// to `[1, u32::MAX]` so the `Duration` division can never see a zero divisor.
+pub fn packet_delay(bytes_per_second: u64, chunk_size: u32) -> Option<Duration> {
+    if bytes_per_second == 0 {
         return None;
     }
 
     let packets_per_second =
-        (bw.saturating_mul(BYTES_PER_KIB) / chunk_size as u64).clamp(1, u32::MAX as u64) as u32;
+        (bytes_per_second / chunk_size as u64).clamp(1, u32::MAX as u64) as u32;
 
     Some(Duration::from_secs(1) / packets_per_second)
 }
@@ -460,30 +460,37 @@ mod tests {
     use tempfile::tempdir;
 
     const OVERSIZED_PAYLOAD_LEN: u16 = 9999;
+    const BYTES_PER_KIB: u64 = 1024;
 
     #[test]
     fn zero_bw_is_unlimited() {
-        assert_eq!(send_delay(0, 1400), None);
+        assert_eq!(packet_delay(0, 1400), None);
     }
 
     #[test]
     fn typical_bw_matches_manual_rate() {
         // 512 KiB/s over 1400 B chunks = 374 pkt/s.
-        assert_eq!(send_delay(512, 1400), Some(Duration::from_secs(1) / 374));
+        assert_eq!(
+            packet_delay(512 * BYTES_PER_KIB, 1400),
+            Some(Duration::from_secs(1) / 374)
+        );
     }
 
     #[test]
     fn rate_below_one_packet_floors_at_one() {
         // 1 KiB/s with a 65500 B chunk rounds to 0 pkt/s; must floor to 1.
-        assert_eq!(send_delay(1, 65500), Some(Duration::from_secs(1)));
+        assert_eq!(
+            packet_delay(BYTES_PER_KIB, 65500),
+            Some(Duration::from_secs(1))
+        );
     }
 
     #[test]
     fn pathological_rate_does_not_divide_by_zero() {
-        // bw*1024/chunk == 2^32 here, which truncated to 0u32 and panicked on
+        // bytes/chunk == 2^32 here, which truncated to 0u32 and panicked on
         // Duration / 0 before the clamp. Now it caps at u32::MAX.
         assert_eq!(
-            send_delay(4_194_304, 1),
+            packet_delay(4_194_304 * BYTES_PER_KIB, 1),
             Some(Duration::from_secs(1) / u32::MAX)
         );
     }

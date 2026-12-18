@@ -15,4 +15,4 @@ pub use protocol::{
 };
 pub use recv::{receive_loop, run_receive};
 pub use report::{NullReporter, TransferEvent, TransferReporter};
-pub use send::{run_send, send_delay};
+pub use send::{packet_delay, run_send};
