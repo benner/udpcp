@@ -12,10 +12,11 @@ use udpcp::{
     validate_chunk_size, validate_nack_size,
 };
 
+use crate::bandwidth::Bandwidth;
 use crate::jsonl_reporter::JsonlReporter;
 use crate::text_reporter::TextReporter;
 
-const BYTES_PER_KIB: u64 = 1024;
+const DEFAULT_BANDWIDTH: Bandwidth = Bandwidth::from_kib_per_second(512);
 
 fn make_reporter(jsonl: bool, progress: bool) -> Box<dyn TransferReporter> {
     if jsonl {
@@ -53,9 +54,9 @@ enum Cmd {
 
 #[derive(Args)]
 struct SendArgs {
-    /// Bandwidth limit (0 = unlimited)
-    #[arg(long, value_name = "KIB/S", default_value_t = 512)]
-    bw: u64,
+    /// Bandwidth limit, e.g. 512, 10MiB/s or 100Mbps (bare number = KiB/s, 0 = unlimited)
+    #[arg(long, value_name = "RATE", default_value_t = DEFAULT_BANDWIDTH)]
+    bw: Bandwidth,
 
     /// Chunk size (1–65500; max 65468 with --verify)
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_CHUNK_SIZE)]
@@ -137,7 +138,7 @@ impl SendArgs {
     fn into_config(self, reporter: &dyn TransferReporter) -> SendConfig<'_> {
         SendConfig {
             chunk_size: self.chunk,
-            delay: packet_delay(self.bw.saturating_mul(BYTES_PER_KIB), self.chunk),
+            delay: packet_delay(self.bw.bytes_per_second(), self.chunk),
             version: ProtocolVersion::for_verify(self.verify),
             reporter,
             limits: SendLimits {
@@ -235,6 +236,33 @@ mod tests {
             }
             Cmd::Recv { .. } => panic!("expected send subcommand"),
         }
+    }
+
+    fn send_bandwidth(arguments: &[&str]) -> u64 {
+        let cli =
+            Cli::try_parse_from([&["udpcp", "send", "file.bin", "host:9999"], arguments].concat())
+                .unwrap();
+
+        match cli.cmd {
+            Cmd::Send { args, .. } => args.bw.bytes_per_second(),
+            Cmd::Recv { .. } => panic!("expected send subcommand"),
+        }
+    }
+
+    #[test]
+    fn send_bw_accepts_units_and_keeps_bare_numbers_as_kib() {
+        assert_eq!(send_bandwidth(&[]), 512 * 1024);
+        assert_eq!(send_bandwidth(&["--bw", "16"]), 16 * 1024);
+        assert_eq!(send_bandwidth(&["--bw", "10MiB/s"]), 10 * 1024 * 1024);
+        assert_eq!(send_bandwidth(&["--bw", "100Mbps"]), 12_500_000);
+        assert_eq!(send_bandwidth(&["--bw", "0"]), 0);
+    }
+
+    #[test]
+    fn send_bw_rejects_an_ambiguous_unit() {
+        let result = Cli::try_parse_from(["udpcp", "send", "f", "h:1", "--bw", "10M"]);
+
+        assert!(result.is_err());
     }
 
     #[test]

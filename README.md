@@ -209,7 +209,7 @@ directory, is refused before the receiver starts listening.
 
 | Flag | Default | Description |
 | ---- | ------- | ----------- |
-| `--bw` | 512 KiB/s | Throttle; 0 = unlimited |
+| `--bw` | 512KiB/s | Throttle, as a rate with a unit (see below); 0 = unlimited |
 | `--chunk` | 1400 B | File bytes per `DATA` packet (1–65500); see [MTU tuning](#mtu-tuning) |
 | `--progress` | off | Print live progress during transfer |
 | `--jsonl` | off | Emit one JSON object per line instead of human output |
@@ -219,6 +219,19 @@ directory, is refused before the receiver starts listening.
 | `--retransmit-timeout` | 3s | Per-attempt wait for ACK/feedback |
 | `--nack-timeout` | 500ms | Extra wait after first NACK to batch more |
 | `--verify-timeout` | 10m | Longest wait for the receiver to verify the file after the last chunk |
+
+`--bw` takes a number and an optional unit; upper and lower case both work:
+
+| Unit | Meaning | Example |
+| ---- | ------- | ------- |
+| none | KiB per second | `--bw 512` |
+| `B`, `KiB`, `MiB`, `GiB` | bytes per second, steps of 1024 | `--bw 10MiB/s` |
+| `KB`, `MB`, `GB` | bytes per second, steps of 1000 | `--bw 10MB/s` |
+| `bps`, `Kbps`, `Mbps`, `Gbps` | bits per second, steps of 1000 | `--bw 100Mbps` |
+
+The `/s` after a byte unit is optional, and fractions such as `1.5MiB/s` are
+accepted. A bare `K`, `M` or `G` is refused, because it does not say whether
+it means 1000 or 1024.
 
 `recv` flags:
 

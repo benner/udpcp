@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Nerijus Bendžiūnas
 // SPDX-License-Identifier: MIT
 
+mod bandwidth;
 mod cli;
 mod jsonl_reporter;
 mod text_reporter;
