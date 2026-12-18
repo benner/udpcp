@@ -139,6 +139,24 @@ fn parse_init(payload: &[u8], out: Option<&str>) -> Result<InitHeader, String> {
     })
 }
 
+fn sibling_temporary_path(final_path: &Path) -> PathBuf {
+    let mut name = final_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".tmp");
+
+    final_path.with_file_name(name)
+}
+
+fn create_temporary_file(path: &Path, size: u64) -> Result<File, String> {
+    let file = File::create(path).map_err(|e| format!("create {}: {}", path.display(), e))?;
+    file.set_len(size)
+        .map_err(|e| format!("set_len {}: {}", path.display(), e))?;
+
+    Ok(file)
+}
+
 impl<'a> ReceiveState<'a> {
     fn new(
         payload: &[u8],
@@ -155,18 +173,8 @@ impl<'a> ReceiveState<'a> {
             final_path,
         } = parse_init(payload, out)?;
 
-        // Sibling tmp keeps the rename within one directory (and one filesystem).
-        let mut tmp_name = final_path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        tmp_name.push(".tmp");
-        let tmp_path = final_path.with_file_name(tmp_name);
-
-        let file =
-            File::create(&tmp_path).map_err(|e| format!("create {}: {}", tmp_path.display(), e))?;
-        file.set_len(size)
-            .map_err(|e| format!("set_len {}: {}", tmp_path.display(), e))?;
+        let tmp_path = sibling_temporary_path(&final_path);
+        let file = create_temporary_file(&tmp_path, size)?;
 
         let received = ChunkSet::new(total);
 
