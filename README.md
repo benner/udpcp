@@ -256,6 +256,19 @@ or a monitoring tool. Like the human output, `--progress` controls the noisier
 events: adding it includes `progress` (throttled to one line per whole percent),
 `pass`, and `missing`.
 
+When a transfer finishes, the sender prints how it went:
+
+```text
+✓ transfer complete  2 passes  765 packets  15 resent (2.0%)  0.70 s  1.43 MiB/s
+```
+
+`packets` counts every `DATA` packet sent and `resent` the ones sent a second
+time or more, so the percentage is the loss the sender saw (it also counts
+packets that only arrived late). A high value means `--bw` is too fast for the
+path or `--chunk` is too big for its MTU. The `completed` JSONL event carries
+the same numbers as `bytes`, `passes`, `packets_sent`, `packets_resent` and
+`elapsed_ms`.
+
 The receiver NACKs a gap as soon as it has persisted past `--nack-holdoff`
 rather than waiting for the sender's end-of-pass `DONE`, and the sender folds
 those NACKs into the blast it is still sending. On a high-latency path this

@@ -65,7 +65,20 @@ impl JsonlReporter {
                     "elapsed_ms": elapsed.as_millis() as u64,
                 })
             }
-            TransferEvent::Completed { .. } => json!({"event": "completed"}),
+            TransferEvent::Completed {
+                bytes,
+                passes,
+                packets_sent,
+                packets_resent,
+                elapsed,
+            } => json!({
+                "event": "completed",
+                "bytes": bytes,
+                "passes": passes,
+                "packets_sent": packets_sent,
+                "packets_resent": packets_resent,
+                "elapsed_ms": elapsed.as_millis() as u64,
+            }),
             TransferEvent::Listening { addr } => {
                 json!({"event": "listening", "addr": addr.to_string()})
             }
@@ -179,6 +192,18 @@ mod tests {
         assert_eq!(saved["event"], "saved");
         assert_eq!(saved["path"], "out.bin");
         assert_eq!(saved["elapsed_ms"], 500);
+    }
+
+    #[test]
+    fn completed_carries_the_transfer_stats() {
+        let v = parse(&line(&JsonlReporter::new(false), completed()));
+
+        assert_eq!(v["event"], "completed");
+        assert_eq!(v["bytes"], 4 * 1024 * 1024);
+        assert_eq!(v["passes"], 2);
+        assert_eq!(v["packets_sent"], 3057);
+        assert_eq!(v["packets_resent"], 61);
+        assert_eq!(v["elapsed_ms"], 2800);
     }
 
     #[test]
