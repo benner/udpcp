@@ -258,12 +258,16 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
 
 // Shared helpers
 
-pub fn validate_chunk_size(chunk_size: u32, version: ProtocolVersion) -> Result<(), String> {
-    let max = if version.verifies() {
+pub(crate) fn max_chunk_size(version: ProtocolVersion) -> u32 {
+    if version.verifies() {
         MAX_CHUNK_SIZE - SHA256_DIGEST_SIZE as u32
     } else {
         MAX_CHUNK_SIZE
-    };
+    }
+}
+
+pub fn validate_chunk_size(chunk_size: u32, version: ProtocolVersion) -> Result<(), String> {
+    let max = max_chunk_size(version);
 
     if chunk_size == 0 || chunk_size > max {
         return Err(format!("chunk size must be in [1, {}]", max));

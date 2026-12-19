@@ -53,6 +53,21 @@ build_static_binary() {
     cp "$REPO_ROOT/target/$MUSL_TARGET/release/udpcp" "$bin"
 }
 
+create_network() {
+    local net="$1" mtu="$2"
+    local options=()
+
+    if [[ "$mtu" -gt 0 ]]; then
+        if [[ "$CONTAINER_RUNTIME" == podman ]]; then
+            options=(--opt "mtu=${mtu}")
+        else
+            options=(--opt "com.docker.network.driver.mtu=${mtu}")
+        fi
+    fi
+
+    "$CONTAINER_RUNTIME" network create "${options[@]}" "$net" >/dev/null
+}
+
 cleanup_network() {
     local net="$1"
     "$CONTAINER_RUNTIME" network rm -f "$net" >/dev/null 2>&1 || true
@@ -76,7 +91,8 @@ with_netem() {
 
 run_test() {
     local name="$1" bin="$2" size="$3" delay_ms="$4" loss_pct="$5"
-    local send_flags=("${@:6}")
+    local link_mtu="$6" expected_chunk="$7"
+    local send_flags=("${@:8}")
     local net recv_name tmpdir src_file out_dir recv_ip
 
     tmpdir="$(mktemp -d)"
@@ -96,7 +112,7 @@ run_test() {
         touch "$src_file"
     fi
 
-    "$CONTAINER_RUNTIME" network create "$net" >/dev/null
+    create_network "$net" "$link_mtu"
     trap 'cleanup_network "$net"; rm -rf "$tmpdir"' RETURN
 
     local netem=""
@@ -157,6 +173,16 @@ run_test() {
     cleanup_container "$recv_name"
     wait "$recv_pid" 2>/dev/null || true
 
+    if [[ "$expected_chunk" -gt 0 ]] &&
+        ! grep --quiet --word-regexp "chunk=${expected_chunk}" "$tmpdir/send.log"; then
+        echo "FAIL (chunk size is not ${expected_chunk})"
+        echo "--- sender log ---"
+        cat "$tmpdir/send.log"
+        FAIL=$((FAIL + 1))
+        ERRORS+=("$name")
+        return
+    fi
+
     if ! cmp -s "$src_file" "$out_dir/dst.bin"; then
         echo "FAIL (content mismatch)"
         FAIL=$((FAIL + 1))
@@ -183,14 +209,18 @@ echo ""
 echo "Running container tests (runtime: $CONTAINER_RUNTIME):"
 echo ""
 
-# NAME                       BIN       BYTES               DELAY_MS  LOSS_PCT  SEND_FLAGS
-run_test basic "$TMPBIN" $((500 * CHUNK)) 0 0
-run_test delay_20ms "$TMPBIN" $((500 * CHUNK)) 20 0
-run_test delay_100ms "$TMPBIN" $((500 * CHUNK)) 100 0
-run_test loss_5pct "$TMPBIN" $((500 * CHUNK)) 0 5
-run_test loss_15pct "$TMPBIN" $((500 * CHUNK)) 0 15
-run_test delay_20ms_loss10 "$TMPBIN" $((500 * CHUNK)) 20 10
-run_test loss_5pct_verify "$TMPBIN" $((500 * CHUNK)) 0 5 --verify
+# NAME   BIN   BYTES   DELAY_MS  LOSS_PCT  LINK_MTU  EXPECTED_CHUNK  SEND_FLAGS
+run_test basic "$TMPBIN" $((500 * CHUNK)) 0 0 0 0
+run_test delay_20ms "$TMPBIN" $((500 * CHUNK)) 20 0 0 0
+run_test delay_100ms "$TMPBIN" $((500 * CHUNK)) 100 0 0 0
+run_test loss_5pct "$TMPBIN" $((500 * CHUNK)) 0 5 0 0
+run_test loss_15pct "$TMPBIN" $((500 * CHUNK)) 0 15 0 0
+run_test delay_20ms_loss10 "$TMPBIN" $((500 * CHUNK)) 20 10 0 0
+run_test loss_5pct_verify "$TMPBIN" $((500 * CHUNK)) 0 5 0 0 --verify
+run_test mtu_1024_auto "$TMPBIN" $((500 * CHUNK)) 0 0 1024 989
+run_test mtu_1024_auto_verify "$TMPBIN" $((500 * CHUNK)) 0 0 1024 957 --verify
+run_test mtu_9000_auto "$TMPBIN" $((500 * CHUNK)) 0 0 9000 1400
+run_test mtu_9000_max "$TMPBIN" $((500 * CHUNK)) 0 0 9000 8965 --chunk max
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
