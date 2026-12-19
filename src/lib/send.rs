@@ -17,6 +17,9 @@ use crate::protocol::*;
 use crate::report::{TransferEvent, TransferReporter};
 
 const FEEDBACK_DRAIN_INTERVAL: usize = 16;
+const MAX_PACING_DEBT: Duration = Duration::from_millis(1);
+const MAX_PACKET_DELAY: Duration = Duration::from_secs(1);
+const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
 
 struct SendSession<'a> {
     sock: &'a UdpSocket,
@@ -29,16 +32,37 @@ struct SendSession<'a> {
 
 struct Pacer {
     delay: Option<Duration>,
+    next_send_at: Instant,
 }
 
 impl Pacer {
-    fn new(delay: Option<Duration>) -> Self {
-        Pacer { delay }
+    fn new(delay: Option<Duration>, now: Instant) -> Self {
+        Pacer {
+            delay,
+            next_send_at: now,
+        }
     }
 
-    fn pause(&self) {
-        if let Some(delay) = self.delay {
-            std::thread::sleep(delay);
+    fn time_until_turn(&mut self, now: Instant) -> Duration {
+        let Some(delay) = self.delay else {
+            return Duration::ZERO;
+        };
+
+        if now.saturating_duration_since(self.next_send_at) > MAX_PACING_DEBT {
+            self.next_send_at = now;
+        }
+
+        let wait = self.next_send_at.saturating_duration_since(now);
+        self.next_send_at += delay;
+
+        wait
+    }
+
+    fn wait_for_turn(&mut self) {
+        let wait = self.time_until_turn(Instant::now());
+
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
         }
     }
 }
@@ -242,7 +266,7 @@ impl SendSession<'_> {
         &self,
         f: &mut File,
         blast: &mut Blast,
-        pacer: &Pacer,
+        pacer: &mut Pacer,
         reporter: &dyn TransferReporter,
         receiver_addr: SocketAddr,
         start: Instant,
@@ -250,6 +274,7 @@ impl SendSession<'_> {
         let mut since_drain = 0;
 
         while let Some(seq) = blast.next_chunk() {
+            pacer.wait_for_turn();
             self.send_one(f, seq, &mut blast.chunk_buf, &mut blast.verify_buf)?;
 
             blast.progress_done = blast
@@ -261,10 +286,6 @@ impl SendSession<'_> {
                 chunk_size: self.chunk_size,
                 elapsed: start.elapsed(),
             });
-
-            if blast.pending_count() > 0 {
-                pacer.pause();
-            }
 
             since_drain += 1;
             if since_drain >= FEEDBACK_DRAIN_INTERVAL {
@@ -349,18 +370,17 @@ fn collect_feedback(
     }
 }
 
-/// Convert a bandwidth limit in bytes per second into the per-packet send
-/// delay. `bytes_per_second == 0` means unlimited. The packet rate is clamped
-/// to `[1, u32::MAX]` so the `Duration` division can never see a zero divisor.
+/// Convert a bandwidth limit in bytes per second into the time between two
+/// packets. `bytes_per_second == 0` means unlimited. The result never exceeds
+/// one second, so a very low limit still sends one packet per second.
 pub fn packet_delay(bytes_per_second: u64, chunk_size: u32) -> Option<Duration> {
     if bytes_per_second == 0 {
         return None;
     }
 
-    let packets_per_second =
-        (bytes_per_second / chunk_size as u64).clamp(1, u32::MAX as u64) as u32;
+    let nanoseconds = chunk_size as u128 * NANOSECONDS_PER_SECOND / bytes_per_second as u128;
 
-    Some(Duration::from_secs(1) / packets_per_second)
+    Some(Duration::from_nanos(nanoseconds as u64).min(MAX_PACKET_DELAY))
 }
 
 fn connect_to(target: &str) -> io::Result<(UdpSocket, SocketAddr)> {
@@ -436,8 +456,8 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
     };
 
     let mut blast = Blast::new(chunk_size, version, total_chunks);
-    let pacer = Pacer::new(delay);
     let start = Instant::now();
+    let mut pacer = Pacer::new(delay, start);
 
     // Best-effort FIN-ACK so the receiver stops lingering immediately.
     let complete = |blast: &Blast, passes: usize| {
@@ -455,7 +475,14 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
     announce_pass(pass, blast.pending_count());
 
     loop {
-        if session.send_pending(&mut f, &mut blast, &pacer, reporter, receiver_addr, start)? {
+        if session.send_pending(
+            &mut f,
+            &mut blast,
+            &mut pacer,
+            reporter,
+            receiver_addr,
+            start,
+        )? {
             complete(&blast, pass);
             return Ok(());
         }
@@ -496,17 +523,15 @@ mod tests {
     }
 
     #[test]
-    fn typical_bw_matches_manual_rate() {
-        // 512 KiB/s over 1400 B chunks = 374 pkt/s.
+    fn typical_bw_gives_the_exact_time_per_chunk() {
         assert_eq!(
             packet_delay(512 * BYTES_PER_KIB, 1400),
-            Some(Duration::from_secs(1) / 374)
+            Some(Duration::from_nanos(2_670_288))
         );
     }
 
     #[test]
-    fn rate_below_one_packet_floors_at_one() {
-        // 1 KiB/s with a 65500 B chunk rounds to 0 pkt/s; must floor to 1.
+    fn rate_below_one_packet_per_second_still_sends_one() {
         assert_eq!(
             packet_delay(BYTES_PER_KIB, 65500),
             Some(Duration::from_secs(1))
@@ -514,13 +539,56 @@ mod tests {
     }
 
     #[test]
-    fn pathological_rate_does_not_divide_by_zero() {
-        // bytes/chunk == 2^32 here, which truncated to 0u32 and panicked on
-        // Duration / 0 before the clamp. Now it caps at u32::MAX.
+    fn huge_rate_with_a_tiny_chunk_needs_no_wait() {
         assert_eq!(
             packet_delay(4_194_304 * BYTES_PER_KIB, 1),
-            Some(Duration::from_secs(1) / u32::MAX)
+            Some(Duration::ZERO)
         );
+        assert_eq!(packet_delay(u64::MAX, 65500), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn pacer_without_a_limit_never_waits() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(None, start);
+
+        assert_eq!(pacer.time_until_turn(start), Duration::ZERO);
+        assert_eq!(pacer.time_until_turn(start), Duration::ZERO);
+    }
+
+    #[test]
+    fn pacer_spaces_packets_one_delay_apart() {
+        let delay = Duration::from_micros(700);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(Some(delay), start);
+
+        assert_eq!(pacer.time_until_turn(start), Duration::ZERO);
+        assert_eq!(pacer.time_until_turn(start), delay);
+        assert_eq!(pacer.time_until_turn(start + delay), delay);
+    }
+
+    #[test]
+    fn pacer_shortens_the_wait_after_a_late_packet() {
+        let delay = Duration::from_micros(700);
+        let late = Duration::from_micros(100);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(Some(delay), start);
+        pacer.time_until_turn(start);
+
+        assert_eq!(pacer.time_until_turn(start + delay + late), Duration::ZERO);
+        assert_eq!(pacer.time_until_turn(start + delay + late), delay - late);
+    }
+
+    #[test]
+    fn pacer_does_not_burst_after_a_long_pause() {
+        let delay = Duration::from_micros(700);
+        let start = Instant::now();
+        let mut pacer = Pacer::new(Some(delay), start);
+        pacer.time_until_turn(start);
+        let resumed = start + Duration::from_secs(5);
+
+        assert_eq!(pacer.time_until_turn(resumed), Duration::ZERO);
+        assert_eq!(pacer.time_until_turn(resumed), delay);
     }
 
     #[test]
