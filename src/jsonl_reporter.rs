@@ -65,7 +65,20 @@ impl JsonlReporter {
                     "elapsed_ms": elapsed.as_millis() as u64,
                 })
             }
-            TransferEvent::Completed => json!({"event": "completed"}),
+            TransferEvent::Completed {
+                bytes,
+                passes,
+                packets_sent,
+                packets_resent,
+                elapsed,
+            } => json!({
+                "event": "completed",
+                "bytes": bytes,
+                "passes": passes,
+                "packets_sent": packets_sent,
+                "packets_resent": packets_resent,
+                "elapsed_ms": elapsed.as_millis() as u64,
+            }),
             TransferEvent::Listening { addr } => {
                 json!({"event": "listening", "addr": addr.to_string()})
             }
@@ -129,6 +142,16 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    fn completed() -> TransferEvent<'static> {
+        TransferEvent::Completed {
+            bytes: 4 * 1024 * 1024,
+            passes: 2,
+            packets_sent: 3057,
+            packets_resent: 61,
+            elapsed: Duration::from_millis(2800),
+        }
+    }
+
     fn line(reporter: &JsonlReporter, event: TransferEvent<'_>) -> String {
         let mut out = Vec::new();
         reporter.render(event, &mut out);
@@ -169,6 +192,18 @@ mod tests {
         assert_eq!(saved["event"], "saved");
         assert_eq!(saved["path"], "out.bin");
         assert_eq!(saved["elapsed_ms"], 500);
+    }
+
+    #[test]
+    fn completed_carries_the_transfer_stats() {
+        let v = parse(&line(&JsonlReporter::new(false), completed()));
+
+        assert_eq!(v["event"], "completed");
+        assert_eq!(v["bytes"], 4 * 1024 * 1024);
+        assert_eq!(v["passes"], 2);
+        assert_eq!(v["packets_sent"], 3057);
+        assert_eq!(v["packets_resent"], 61);
+        assert_eq!(v["elapsed_ms"], 2800);
     }
 
     #[test]
@@ -272,7 +307,7 @@ mod tests {
             "progress should be silent without --progress"
         );
 
-        assert!(!line(&quiet, TransferEvent::Completed).is_empty());
+        assert!(!line(&quiet, completed()).is_empty());
     }
 
     #[test]

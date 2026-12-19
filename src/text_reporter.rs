@@ -87,8 +87,23 @@ impl TextReporter {
                     let _ = writeln!(out, "pass {}  {} chunks", pass, chunks);
                 }
             }
-            TransferEvent::Completed => {
-                let _ = writeln!(out, "✓ transfer complete");
+            TransferEvent::Completed {
+                bytes,
+                passes,
+                packets_sent,
+                packets_resent,
+                elapsed,
+            } => {
+                let secs = elapsed.as_secs_f64().max(0.001);
+                let mib_per_s = bytes as f64 / secs / BYTES_PER_KIB / BYTES_PER_KIB;
+                let resent_pct = packets_resent as f64 / packets_sent.max(1) as f64 * 100.0;
+                let pass_word = if passes == 1 { "pass" } else { "passes" };
+
+                let _ = writeln!(
+                    out,
+                    "✓ transfer complete  {} {}  {} packets  {} resent ({:.1}%)  {:.2} s  {:.2} MiB/s",
+                    passes, pass_word, packets_sent, packets_resent, resent_pct, secs, mib_per_s
+                );
             }
             TransferEvent::Listening { addr } => {
                 let _ = writeln!(out, "listening on {}", addr);
@@ -154,6 +169,16 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    fn completed() -> TransferEvent<'static> {
+        TransferEvent::Completed {
+            bytes: 4 * 1024 * 1024,
+            passes: 2,
+            packets_sent: 3057,
+            packets_resent: 61,
+            elapsed: Duration::from_millis(2800),
+        }
+    }
+
     fn render(reporter: &TextReporter, event: TransferEvent<'_>) -> (String, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -164,6 +189,26 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    #[test]
+    fn clean_single_pass_transfer_reads_naturally() {
+        let r = TextReporter::new(false);
+
+        assert_eq!(
+            render(
+                &r,
+                TransferEvent::Completed {
+                    bytes: 0,
+                    passes: 1,
+                    packets_sent: 0,
+                    packets_resent: 0,
+                    elapsed: Duration::from_secs(1),
+                }
+            )
+            .0,
+            "✓ transfer complete  1 pass  0 packets  0 resent (0.0%)  1.00 s  0.00 MiB/s\n"
+        );
     }
 
     #[test]
@@ -183,8 +228,8 @@ mod tests {
             "sending f.bin  5000 bytes  4 chunks\n"
         );
         assert_eq!(
-            render(&r, TransferEvent::Completed).0,
-            "✓ transfer complete\n"
+            render(&r, completed()).0,
+            "✓ transfer complete  2 passes  3057 packets  61 resent (2.0%)  2.80 s  1.43 MiB/s\n"
         );
         assert_eq!(
             render(
@@ -325,9 +370,10 @@ mod tests {
         );
 
         // The bar left the cursor mid-line, so the next status line is newline-prefixed.
-        assert_eq!(
-            render(&loud, TransferEvent::Completed).0,
-            "\n✓ transfer complete\n"
+        assert!(
+            render(&loud, completed())
+                .0
+                .starts_with("\n✓ transfer complete  ")
         );
     }
 }

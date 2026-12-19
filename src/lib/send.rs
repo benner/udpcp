@@ -37,6 +37,8 @@ struct Blast {
     verify_buf: Vec<u8>,
     drain_buf: Vec<u8>,
     progress_done: u32,
+    packets_sent: u64,
+    packets_resent: u64,
 }
 
 impl Blast {
@@ -54,6 +56,8 @@ impl Blast {
             },
             drain_buf: vec![0u8; MAX_UDP_PAYLOAD],
             progress_done: 0,
+            packets_sent: 0,
+            packets_resent: 0,
         }
     }
 
@@ -69,12 +73,15 @@ impl Blast {
         if self.next_fresh < self.total_chunks {
             let seq = self.next_fresh;
             self.next_fresh += 1;
+            self.packets_sent += 1;
 
             return Some(seq);
         }
 
         let seq = self.retransmits.pop_front()?;
         self.queued_retransmits.remove(seq);
+        self.packets_sent += 1;
+        self.packets_resent += 1;
 
         Some(seq)
     }
@@ -409,12 +416,6 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
         chunks: total_chunks,
     });
 
-    // Best-effort FIN-ACK so the receiver stops lingering immediately.
-    let complete = || {
-        let _ = send_control(&sock, receiver_addr, PacketType::FinAck, 0);
-        reporter.report(TransferEvent::Completed);
-    };
-
     let announce_pass = |pass, chunks: usize| {
         if chunks > 0 {
             reporter.report(TransferEvent::PassStarted { pass, chunks });
@@ -423,19 +424,32 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
 
     let mut blast = Blast::new(chunk_size, version, total_chunks);
     let start = Instant::now();
+
+    // Best-effort FIN-ACK so the receiver stops lingering immediately.
+    let complete = |blast: &Blast, passes: usize| {
+        let _ = send_control(&sock, receiver_addr, PacketType::FinAck, 0);
+        reporter.report(TransferEvent::Completed {
+            bytes: size,
+            passes,
+            packets_sent: blast.packets_sent,
+            packets_resent: blast.packets_resent,
+            elapsed: start.elapsed(),
+        });
+    };
+
     let mut pass = 1;
     announce_pass(pass, blast.pending_count());
 
     loop {
         if session.send_pending(&mut f, &mut blast, reporter, receiver_addr, start)? {
-            complete();
+            complete(&blast, pass);
             return Ok(());
         }
 
         send_control(&sock, addr, PacketType::Done, total_chunks)?;
         match collect_feedback(&sock, receiver_addr, limits)? {
             Feedback::Complete => {
-                complete();
+                complete(&blast, pass);
                 return Ok(());
             }
             Feedback::Retransmit(missing) => {
@@ -876,6 +890,18 @@ mod tests {
 
         assert_eq!(blast.next_chunk(), Some(1));
         assert_eq!(blast.next_chunk(), None);
+    }
+
+    #[test]
+    fn blast_counts_packets_sent_and_resent() {
+        let mut blast = Blast::new(1400, ProtocolVersion::V1, 4);
+        while blast.next_chunk().is_some() {}
+        assert_eq!((blast.packets_sent, blast.packets_resent), (4, 0));
+
+        blast.enqueue(&[1, 3]);
+        while blast.next_chunk().is_some() {}
+
+        assert_eq!((blast.packets_sent, blast.packets_resent), (6, 2));
     }
 
     #[test]
