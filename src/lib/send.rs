@@ -23,9 +23,24 @@ struct SendSession<'a> {
     target: SocketAddr,
     chunk_size: u32,
     total_chunks: u32,
-    delay: Option<Duration>,
     version: ProtocolVersion,
     limits: SendLimits,
+}
+
+struct Pacer {
+    delay: Option<Duration>,
+}
+
+impl Pacer {
+    fn new(delay: Option<Duration>) -> Self {
+        Pacer { delay }
+    }
+
+    fn pause(&self) {
+        if let Some(delay) = self.delay {
+            std::thread::sleep(delay);
+        }
+    }
 }
 
 struct Blast {
@@ -227,6 +242,7 @@ impl SendSession<'_> {
         &self,
         f: &mut File,
         blast: &mut Blast,
+        pacer: &Pacer,
         reporter: &dyn TransferReporter,
         receiver_addr: SocketAddr,
         start: Instant,
@@ -246,10 +262,8 @@ impl SendSession<'_> {
                 elapsed: start.elapsed(),
             });
 
-            if let Some(d) = self.delay
-                && blast.pending_count() > 0
-            {
-                std::thread::sleep(d);
+            if blast.pending_count() > 0 {
+                pacer.pause();
             }
 
             since_drain += 1;
@@ -404,7 +418,6 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
         target: addr,
         chunk_size,
         total_chunks,
-        delay,
         version,
         limits,
     };
@@ -423,6 +436,7 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
     };
 
     let mut blast = Blast::new(chunk_size, version, total_chunks);
+    let pacer = Pacer::new(delay);
     let start = Instant::now();
 
     // Best-effort FIN-ACK so the receiver stops lingering immediately.
@@ -441,7 +455,7 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
     announce_pass(pass, blast.pending_count());
 
     loop {
-        if session.send_pending(&mut f, &mut blast, reporter, receiver_addr, start)? {
+        if session.send_pending(&mut f, &mut blast, &pacer, reporter, receiver_addr, start)? {
             complete(&blast, pass);
             return Ok(());
         }
@@ -705,7 +719,6 @@ mod tests {
             target: receiver_addr,
             chunk_size: 1400,
             total_chunks: 1,
-            delay: None,
             version: ProtocolVersion::V1,
             limits: SendLimits {
                 handshake_attempts: 1,
@@ -739,7 +752,6 @@ mod tests {
             target: target.local_addr().unwrap(),
             chunk_size: 1400,
             total_chunks: 1,
-            delay: None,
             version: ProtocolVersion::V1,
             limits: SendLimits::default(),
         };
