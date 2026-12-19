@@ -65,7 +65,7 @@ impl JsonlReporter {
                     "elapsed_ms": elapsed.as_millis() as u64,
                 })
             }
-            TransferEvent::Completed => json!({"event": "completed"}),
+            TransferEvent::Completed { .. } => json!({"event": "completed"}),
             TransferEvent::Listening { addr } => {
                 json!({"event": "listening", "addr": addr.to_string()})
             }
@@ -128,6 +128,16 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::time::Duration;
+
+    fn completed() -> TransferEvent<'static> {
+        TransferEvent::Completed {
+            bytes: 4 * 1024 * 1024,
+            passes: 2,
+            packets_sent: 3057,
+            packets_resent: 61,
+            elapsed: Duration::from_millis(2800),
+        }
+    }
 
     fn line(reporter: &JsonlReporter, event: TransferEvent<'_>) -> String {
         let mut out = Vec::new();
@@ -272,7 +282,7 @@ mod tests {
             "progress should be silent without --progress"
         );
 
-        assert!(!line(&quiet, TransferEvent::Completed).is_empty());
+        assert!(!line(&quiet, completed()).is_empty());
     }
 
     #[test]

@@ -87,7 +87,7 @@ impl TextReporter {
                     let _ = writeln!(out, "pass {}  {} chunks", pass, chunks);
                 }
             }
-            TransferEvent::Completed => {
+            TransferEvent::Completed { .. } => {
                 let _ = writeln!(out, "✓ transfer complete");
             }
             TransferEvent::Listening { addr } => {
@@ -154,6 +154,16 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    fn completed() -> TransferEvent<'static> {
+        TransferEvent::Completed {
+            bytes: 4 * 1024 * 1024,
+            passes: 2,
+            packets_sent: 3057,
+            packets_resent: 61,
+            elapsed: Duration::from_millis(2800),
+        }
+    }
+
     fn render(reporter: &TextReporter, event: TransferEvent<'_>) -> (String, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -182,10 +192,7 @@ mod tests {
             .0,
             "sending f.bin  5000 bytes  4 chunks\n"
         );
-        assert_eq!(
-            render(&r, TransferEvent::Completed).0,
-            "✓ transfer complete\n"
-        );
+        assert_eq!(render(&r, completed()).0, "✓ transfer complete\n");
         assert_eq!(
             render(
                 &r,
@@ -325,9 +332,6 @@ mod tests {
         );
 
         // The bar left the cursor mid-line, so the next status line is newline-prefixed.
-        assert_eq!(
-            render(&loud, TransferEvent::Completed).0,
-            "\n✓ transfer complete\n"
-        );
+        assert_eq!(render(&loud, completed()).0, "\n✓ transfer complete\n");
     }
 }

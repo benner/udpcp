@@ -33,8 +33,15 @@ pub enum TransferEvent<'a> {
         elapsed: Duration,
     },
 
-    /// The receiver FINed: every chunk is in.
-    Completed,
+    /// The receiver FINed: every chunk is in. `packets_sent` counts every
+    /// `DATA` packet, `packets_resent` the ones sent a second time or more.
+    Completed {
+        bytes: u64,
+        passes: usize,
+        packets_sent: u64,
+        packets_resent: u64,
+        elapsed: Duration,
+    },
 
     /// The receiver is bound and waiting for an INIT.
     Listening { addr: SocketAddr },
