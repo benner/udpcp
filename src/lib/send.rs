@@ -447,6 +447,7 @@ pub fn run_send(file: &str, target: &str, config: SendConfig) -> io::Result<()> 
         name,
         bytes: size,
         chunks: total_chunks,
+        chunk_size,
     });
 
     let announce_pass = |pass, chunks: usize| {

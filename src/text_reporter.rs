@@ -79,8 +79,13 @@ impl TextReporter {
                 name,
                 bytes,
                 chunks,
+                chunk_size,
             } => {
-                let _ = writeln!(out, "sending {}  {} bytes  {} chunks", name, bytes, chunks);
+                let _ = writeln!(
+                    out,
+                    "sending {}  {} bytes  {} chunks  chunk={}",
+                    name, bytes, chunks, chunk_size
+                );
             }
             TransferEvent::PassStarted { pass, chunks } => {
                 if self.progress {
@@ -221,11 +226,12 @@ mod tests {
                 TransferEvent::Sending {
                     name: "f.bin",
                     bytes: 5000,
-                    chunks: 4
+                    chunks: 4,
+                    chunk_size: 1400
                 }
             )
             .0,
-            "sending f.bin  5000 bytes  4 chunks\n"
+            "sending f.bin  5000 bytes  4 chunks  chunk=1400\n"
         );
         assert_eq!(
             render(&r, completed()).0,

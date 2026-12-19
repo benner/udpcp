@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 mod bandwidth;
+mod chunk_choice;
 mod cli;
 mod jsonl_reporter;
 mod text_reporter;

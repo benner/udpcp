@@ -210,7 +210,7 @@ directory, is refused before the receiver starts listening.
 | Flag | Default | Description |
 | ---- | ------- | ----------- |
 | `--bw` | 512KiB/s | Throttle, as a rate with a unit (see below); 0 = unlimited |
-| `--chunk` | 1400 B | File bytes per `DATA` packet (1–65500); see [MTU tuning](#mtu-tuning) |
+| `--chunk` | auto | File bytes per `DATA` packet (1–65500), `auto` or `max`; see [MTU tuning](#mtu-tuning) |
 | `--progress` | off | Print live progress during transfer |
 | `--jsonl` | off | Emit one JSON object per line instead of human output |
 | `--verify` | off | Prepend SHA-256 to each chunk so the receiver can detect corruption (protocol v2) |
@@ -363,9 +363,24 @@ Largest `--chunk` per link MTU:
 
 IPv6 needs a link MTU of at least 1280 B, so the last row has no IPv6 values.
 
-The default `--chunk 1400` fits standard Ethernet in every column, but it is
-too large for a WireGuard tunnel at its default MTU. Pick a value with some
-margin below the table:
+By default (`--chunk auto`) the sender asks the kernel for the MTU of the
+route to the target and uses the largest chunk that fits, but never more than
+1400 B. On standard Ethernet that is 1400; on a WireGuard tunnel with MTU 1420
+it is 1385. The `sending` line shows the value in use:
+
+```text
+sending archive.tar.gz  4194304 bytes  4241 chunks  chunk=989
+```
+
+`--chunk max` drops the 1400 B limit and fills the route MTU (1465 on
+Ethernet, 65500 on loopback). Use it only when every hop of the path is known
+to carry that size.
+
+The kernel knows the outgoing interface and any smaller path MTU it has
+already learned, not a smaller hop further along that it has never seen. The
+detection works on Linux; elsewhere, or when the kernel reports nothing, the
+chunk is 1400. When a path still needs a smaller value, set it by hand, with
+some margin below the table:
 
 ```sh
 udpcp send --chunk 1300 archive.tar.gz 203.0.113.10:9000          # MTU 1420

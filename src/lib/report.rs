@@ -20,6 +20,7 @@ pub enum TransferEvent<'a> {
         name: &'a str,
         bytes: u64,
         chunks: u32,
+        chunk_size: u32,
     },
 
     /// A blast/retransmit pass over the listed number of pending chunks.

@@ -7,12 +7,13 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 
 use udpcp::{
-    DEFAULT_CHUNK_SIZE, DEFAULT_LINGER_SECONDS, ProtocolVersion, RecvConfig, RecvLimits,
-    SendConfig, SendLimits, TransferReporter, packet_delay, run_receive, run_send,
+    DEFAULT_LINGER_SECONDS, ProtocolVersion, RecvConfig, RecvLimits, SendConfig, SendLimits,
+    TransferReporter, largest_chunk_size_for, packet_delay, run_receive, run_send,
     validate_chunk_size, validate_nack_size,
 };
 
 use crate::bandwidth::Bandwidth;
+use crate::chunk_choice::ChunkChoice;
 use crate::jsonl_reporter::JsonlReporter;
 use crate::text_reporter::TextReporter;
 
@@ -58,9 +59,10 @@ struct SendArgs {
     #[arg(long, value_name = "RATE", default_value_t = DEFAULT_BANDWIDTH)]
     bw: Bandwidth,
 
-    /// Chunk size (1–65500; max 65468 with --verify) [default: 1400]
-    #[arg(long, value_name = "BYTES")]
-    chunk: Option<u32>,
+    /// Chunk size in bytes (1–65500; max 65468 with --verify), `auto` to fit
+    /// the route MTU up to 1400, or `max` to fill the route MTU
+    #[arg(long, value_name = "BYTES", default_value_t = ChunkChoice::Auto)]
+    chunk: ChunkChoice,
 
     /// Show transfer progress bar
     #[arg(long)]
@@ -135,8 +137,14 @@ fn parse_nack_size(value: &str) -> Result<u32, String> {
 }
 
 impl SendArgs {
-    fn chunk_size(&self) -> u32 {
-        self.chunk.unwrap_or(DEFAULT_CHUNK_SIZE)
+    fn chunk_size(&self, target: &str) -> u32 {
+        let largest_fitting = self
+            .chunk
+            .needs_route_mtu()
+            .then(|| largest_chunk_size_for(target, ProtocolVersion::for_verify(self.verify)))
+            .flatten();
+
+        self.chunk.resolve(largest_fitting)
     }
 
     fn into_config(self, chunk_size: u32, reporter: &dyn TransferReporter) -> SendConfig<'_> {
@@ -178,7 +186,7 @@ impl Cli {
             Cmd::Send { file, target, args } => {
                 // Guard the chunk size before `into_config` runs `packet_delay`,
                 // which divides by it.
-                let chunk_size = args.chunk_size();
+                let chunk_size = args.chunk_size(&target);
                 validate_chunk_size(chunk_size, ProtocolVersion::for_verify(args.verify))
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
@@ -209,6 +217,7 @@ impl Cli {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use udpcp::DEFAULT_CHUNK_SIZE;
 
     #[test]
     fn cli_definition_is_valid() {
@@ -286,9 +295,17 @@ mod tests {
     }
 
     #[test]
-    fn send_chunk_defaults_to_module_constant_unless_set() {
-        assert_eq!(send_arguments(&[]).chunk_size(), DEFAULT_CHUNK_SIZE);
-        assert_eq!(send_arguments(&["--chunk", "980"]).chunk_size(), 980);
+    fn send_chunk_is_picked_automatically_unless_set() {
+        assert_eq!(send_arguments(&[]).chunk, ChunkChoice::Auto);
+        assert_eq!(
+            send_arguments(&[]).chunk_size("not a target"),
+            DEFAULT_CHUNK_SIZE
+        );
+        assert_eq!(
+            send_arguments(&["--chunk", "980"]).chunk_size("not a target"),
+            980
+        );
+        assert_eq!(send_arguments(&["--chunk", "max"]).chunk, ChunkChoice::Max);
     }
 
     #[test]

@@ -29,10 +29,17 @@ impl JsonlReporter {
                 name,
                 bytes,
                 chunks,
+                chunk_size,
             } => {
                 self.last_pct.store(-1, Ordering::Relaxed);
 
-                json!({"event": "sending", "name": name, "bytes": bytes, "chunks": chunks})
+                json!({
+                    "event": "sending",
+                    "name": name,
+                    "bytes": bytes,
+                    "chunks": chunks,
+                    "chunk_size": chunk_size,
+                })
             }
             TransferEvent::PassStarted { pass, chunks } => {
                 if !self.progress {
@@ -172,9 +179,11 @@ mod tests {
                 name: "f.bin",
                 bytes: 5000,
                 chunks: 4,
+                chunk_size: 1400,
             },
         ));
 
+        assert_eq!(v["chunk_size"], 1400);
         assert_eq!(v["event"], "sending");
         assert_eq!(v["name"], "f.bin");
         assert_eq!(v["bytes"], 5000);
