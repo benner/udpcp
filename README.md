@@ -492,3 +492,13 @@ sends a 500-chunk (700 kB) file. Auto-detects `podman` (preferred) or
 | `loss_15pct` | — | 15% | |
 | `delay_20ms_loss10` | 20 ms | 10% | |
 | `loss_5pct_verify` | — | 5% | `--verify` |
+
+Four more scenarios set the MTU of the container network and check the chunk
+size the sender picks, as printed in its `sending` line:
+
+| Scenario | Link MTU | Sender flags | Expected chunk |
+| -------- | -------: | ------------ | -------------: |
+| `mtu_1024_auto` | 1024 | | 989 |
+| `mtu_1024_auto_verify` | 1024 | `--verify` | 957 |
+| `mtu_9000_auto` | 9000 | | 1400 |
+| `mtu_9000_max` | 9000 | `--chunk max` | 8965 |
