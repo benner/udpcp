@@ -58,9 +58,9 @@ struct SendArgs {
     #[arg(long, value_name = "RATE", default_value_t = DEFAULT_BANDWIDTH)]
     bw: Bandwidth,
 
-    /// Chunk size (1–65500; max 65468 with --verify)
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_CHUNK_SIZE)]
-    chunk: u32,
+    /// Chunk size (1–65500; max 65468 with --verify) [default: 1400]
+    #[arg(long, value_name = "BYTES")]
+    chunk: Option<u32>,
 
     /// Show transfer progress bar
     #[arg(long)]
@@ -135,10 +135,14 @@ fn parse_nack_size(value: &str) -> Result<u32, String> {
 }
 
 impl SendArgs {
-    fn into_config(self, reporter: &dyn TransferReporter) -> SendConfig<'_> {
+    fn chunk_size(&self) -> u32 {
+        self.chunk.unwrap_or(DEFAULT_CHUNK_SIZE)
+    }
+
+    fn into_config(self, chunk_size: u32, reporter: &dyn TransferReporter) -> SendConfig<'_> {
         SendConfig {
-            chunk_size: self.chunk,
-            delay: packet_delay(self.bw.bytes_per_second(), self.chunk),
+            chunk_size,
+            delay: packet_delay(self.bw.bytes_per_second(), chunk_size),
             version: ProtocolVersion::for_verify(self.verify),
             reporter,
             limits: SendLimits {
@@ -174,11 +178,16 @@ impl Cli {
             Cmd::Send { file, target, args } => {
                 // Guard the chunk size before `into_config` runs `packet_delay`,
                 // which divides by it.
-                validate_chunk_size(args.chunk, ProtocolVersion::for_verify(args.verify))
+                let chunk_size = args.chunk_size();
+                validate_chunk_size(chunk_size, ProtocolVersion::for_verify(args.verify))
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
                 let reporter = make_reporter(args.jsonl, args.progress);
-                run_send(&file, &target, args.into_config(reporter.as_ref()))
+                run_send(
+                    &file,
+                    &target,
+                    args.into_config(chunk_size, reporter.as_ref()),
+                )
             }
             Cmd::Recv {
                 port,
@@ -263,6 +272,23 @@ mod tests {
         let result = Cli::try_parse_from(["udpcp", "send", "f", "h:1", "--bw", "10M"]);
 
         assert!(result.is_err());
+    }
+
+    fn send_arguments(arguments: &[&str]) -> SendArgs {
+        let cli =
+            Cli::try_parse_from([&["udpcp", "send", "file.bin", "host:9999"], arguments].concat())
+                .unwrap();
+
+        match cli.cmd {
+            Cmd::Send { args, .. } => args,
+            Cmd::Recv { .. } => panic!("expected send subcommand"),
+        }
+    }
+
+    #[test]
+    fn send_chunk_defaults_to_module_constant_unless_set() {
+        assert_eq!(send_arguments(&[]).chunk_size(), DEFAULT_CHUNK_SIZE);
+        assert_eq!(send_arguments(&["--chunk", "980"]).chunk_size(), 980);
     }
 
     #[test]
